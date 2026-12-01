@@ -1499,3 +1499,10 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - **Check:** the new SQL run read-only on the portal DB over 720 hours: 0 rows (old rule 10), 473 ms. New test on the SQL shape; all 107 test files green. Merged `4360a20`.
 - **Not changed, noted:** dash still stores the late webhook as a second reply event for that lead (16 in the 10 days to 2026-12-01) because its text differs from the recovered first message; whether the funnel counts that lead's reply twice was not checked.
 
+
+## 2026-12-01: backlog email track paused on a false alarm; fix #567 (pause rule, daily cap)
+- 11-27 run: email health went red on "2 contactos sin correo 1 un día después" (2 of the 39 email leads of 11-25 never got Email 1; 0 bounces, 0 complaints). Max set `backlog-react:email-paused` and removed the 98 email leads still in the sequence from workflow `7cd53bce` (they got Email 1 only and keep the `reactivacion-email` tag, so they are never picked again and never reach Lost).
+- While paused, never-replied leads were held but still took slots of the 150: email_held 51, 79, 101; leads tagged 99 (11-27), 71 (11-30), 49 (12-01).
+- #567 (`9f9a078`, live 12-01 21:30 UTC): missing Email 1 no longer pauses the email track unless nothing went out at all (Ron's stop rule is spam complaints and bounces over 2%); `takeUntilCap` walks candidates until 150 are actually tagged, at most 4x the limit examined per run (`limit`, `examined` in the run log).
+- Campaign totals to 12-01 (1,019 contacted since 11-12): 936 reached, 173 replied (17%), 14 calls booked. Email: 96 contacted, 94 reached, 0 replies so far. Since 11-25 every WhatsApp failure is a normal Meta one (limit, experiment, not on WhatsApp); none refused at the account level. 153 struck-out cards moved to the Lost stage (11-27 and 11-30).
+- Open: the email pause flag is still set (cleared by hand, Ron's go); what to do with the 98 email leads pulled out mid-sequence.
