@@ -24155,12 +24155,18 @@ async function runBacklogReactivation(correlationId) {
     }
   }
 
+  // The daily limit counts leads actually tagged. Candidates come in eligible
+  // order (newest silence first) and are decided one by one until the limit is
+  // met, so a never-replied lead held while the email track is paused does not
+  // use a slot (2026-12-01: held leads ate the cap, 150 a day fell to 49).
+  // Examined is capped at 4x the limit so a long pause stays cheap.
+  const limit = Math.max(0, Number(process.env.BACKLOG_REACT_DAILY || 150));
+  const maxExamined = limit * 4;
   let picked = [], eligible = 0, skips = {};
   if (!paused) {
     const clientEmails = await loadActiveClientEmails();
     if (!clientEmails) throw new Error('client list unavailable (portal client_dashboards)');
-    const limit = Math.max(0, Number(process.env.BACKLOG_REACT_DAILY || 150));
-    ({ picked, eligible, skips } = backlogReact.selectBacklog(cards, { now, limit, clientEmails, personalTag: PERSONAL_CONTACT_TAG }));
+    ({ picked, eligible, skips } = backlogReact.selectBacklog(cards, { now, limit: maxExamined, clientEmails, personalTag: PERSONAL_CONTACT_TAG }));
   }
   // Read each thread and pick the situation; write it before the tag, because
   // the tag starts the workflow and the workflow branches on the field.
@@ -24170,12 +24176,12 @@ async function runBacklogReactivation(correlationId) {
   // email_held = never-replied leads skipped while the email track is paused.
   const taggedEmail = [];
   let emailHeld = 0, wouldEmail = 0, wouldWhatsapp = 0;
-  for (const o of picked) {
+  const walk = await backlogReact.takeUntilCap(picked, async (o) => {
     let situation = null;
     try { situation = await backlogReactSituation(o.contactId, correlationId); }
     catch (err) { console.error(`backlog-react: situation failed ${o.contactId}:`, err.message); }
     situations[situation || 'sin_clasificar'] = (situations[situation || 'sin_clasificar'] || 0) + 1;
-    if (!situation) continue;
+    if (!situation) return 'skip';
     let channel = 'whatsapp';
     if (emailEnabled && situation === backlogReact.CONFIG.emailSituation) {
       try {
@@ -24186,8 +24192,9 @@ async function runBacklogReactivation(correlationId) {
         });
       } catch (err) { console.error(`backlog-react: email channel read failed ${o.contactId}:`, err.message); }
     }
-    if (channel === 'hold') { emailHeld++; continue; }
-    if (mode !== 'live') { if (channel === 'email') wouldEmail++; else wouldWhatsapp++; continue; }
+    if (channel === 'hold') { emailHeld++; return 'hold'; }
+    if (mode !== 'live') { if (channel === 'email') wouldEmail++; else wouldWhatsapp++; return 'tag'; }
+    let verdict = 'skip';
     try {
       await ghlSetContactField(o.contactId, backlogReact.CONFIG.situationFieldId, situation);
       if (channel === 'email') {
@@ -24197,13 +24204,17 @@ async function runBacklogReactivation(correlationId) {
         await ghlAddContactTag(o.contactId, backlogReact.CONFIG.enrolTag);
         tagged.push(o.contactId);
       }
+      verdict = 'tag';
     } catch (err) { tagFailed.push(o.contactId); console.error(`backlog-react: enrol failed ${o.contactId}:`, err.message); }
     await new Promise((r) => setTimeout(r, 150));
-  }
+    return verdict;
+  }, limit, maxExamined);
+  const decided = mode === 'live' ? tagged.length + taggedEmail.length : wouldEmail + wouldWhatsapp;
   const email = emailEnabled ? { tagged: mode === 'live' ? taggedEmail.length : wouldEmail, health: emailHealth, paused: emailPaused } : null;
-  const line = backlogReact.verdictLine({ mode, picked: mode === 'live' ? tagged.length + taggedEmail.length : picked.length, eligible, health, paused, situations, closed: mode === 'live' ? closed : struckOut.length, email });
+  const line = backlogReact.verdictLine({ mode, picked: decided, eligible, health, paused, situations, closed: mode === 'live' ? closed : struckOut.length, email });
   log('backlog_react_run', paused || health.level === 'red' || tagFailed.length || (emailHealth && emailHealth.level === 'red') ? 'warning' : 'ok',
-    { mode, started_at: new Date(now).toISOString(), tagged, tag_failed: tagFailed.length, would_tag: mode === 'dry_run' ? picked.length : 0, eligible, skips, situations, struck_out: struckOut.length, moved_to_lost: closed, health: { ...health }, paused,
+    { mode, started_at: new Date(now).toISOString(), tagged, tag_failed: tagFailed.length, would_tag: mode === 'dry_run' ? decided : 0, eligible, skips, situations, struck_out: struckOut.length, moved_to_lost: closed, health: { ...health }, paused,
+      limit, examined: walk.examined,
       tagged_email: taggedEmail, email_enabled: emailEnabled, email_health: emailHealth, email_paused: emailPaused, email_held: emailHeld, email_removed: emailRemoved, would_email: wouldEmail, would_whatsapp: wouldWhatsapp });
   await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: mode === 'dry_run' ? `[DRY RUN] ${line}` : line })
     .catch((e) => console.error('backlog-react: DM failed:', e.message));

@@ -150,8 +150,16 @@ check('all four stages are in scope', [S.INITIAL_CONTACT, S.STRIKE_1, S.STRIKE_2
   check('email health: unsubscribes are reported, never red', [u.level, u.unsubscribed], ['green', 10]);
   const unsent = rows(30); unsent[0].dndKind = 'bounce'; unsent[0].sent = false; unsent[1].dndKind = 'bounce'; unsent[1].sent = false;
   check('email health: a bounce without a send does not count', br.evaluateEmailHealth(unsent, NOW).bounced, 0);
-  const missing = [...rows(28), ...Array.from({ length: 2 }, (_, i) => ({ contactId: `m${i}`, at: old, sent: false, dndKind: null }))];
-  check('email health: missing over 5% at warmup is red', br.evaluateEmailHealth(missing, NOW).level, 'red');
+  // 2026-11-27: GHL silently skipped 2 of 39 addresses; that alone paused the track.
+  const missing = [...rows(37), ...Array.from({ length: 2 }, (_, i) => ({ contactId: `m${i}`, at: old, sent: false, dndKind: null }))];
+  const m = br.evaluateEmailHealth(missing, NOW);
+  check('email health: 2 of 39 missing stays green, counts reported', [m.level, m.missing, m.due, m.sent, m.reasons], ['green', 2, 39, 37, []]);
+  const many = [...rows(10), ...Array.from({ length: 20 }, (_, i) => ({ contactId: `n${i}`, at: old, sent: false, dndKind: null }))];
+  check('email health: many missing but some sent stays green', br.evaluateEmailHealth(many, NOW).level, 'green');
+  const none = Array.from({ length: 39 }, (_, i) => ({ contactId: `z${i}`, at: old, sent: false, dndKind: null }));
+  check('email health: every due lead missing is red', br.evaluateEmailHealth(none, NOW).reasons, ['ninguno de 39 contactos recibió el correo 1']);
+  const spamPlusMissing = [...rows(37), { contactId: 'x', at: old, sent: false, dndKind: null }]; spamPlusMissing[0].dndKind = 'complaint';
+  check('email health: complaint still red with some missing', br.evaluateEmailHealth(spamPlusMissing, NOW).reasons, ['1 quejas de spam']);
   const fresh = Array.from({ length: 30 }, (_, i) => ({ contactId: `f${i}`, at: NOW - 2 * 3600e3, sent: false, dndKind: null }));
   check('email health: unsent inside the grace period is not missing', br.evaluateEmailHealth(fresh, NOW).level, 'green');
   const few = Array.from({ length: 5 }, (_, i) => ({ contactId: `w${i}`, at: old, sent: false, dndKind: null }));
@@ -173,7 +181,24 @@ check('all four stages are in scope', [S.INITIAL_CONTACT, S.STRIKE_1, S.STRIKE_2
   check('index: tagged stays WhatsApp-only, email leads logged apart', /tagged_email: taggedEmail/.test(SRC), true);
   check('index: inCampaign covers the email tag', /t\.includes\(backlogReact\.CONFIG\.emailTag\)/.test(SRC), true);
   check('index: a red email check only writes in live mode', /if \(!emailPaused && emailHealth\.level === 'red'\) \{\s*emailPaused = [^\n]+\n\s*if \(mode === 'live'\)/.test(SRC), true);
+  check('index: the run walks candidates with takeUntilCap', /backlogReact\.takeUntilCap\(picked, async \(o\) =>/.test(SRC), true);
+  check('index: a held lead returns hold, not a slot', /if \(channel === 'hold'\) \{ emailHeld\+\+; return 'hold'; \}/.test(SRC), true);
+  check('index: candidates fetched up to 4x the limit', /selectBacklog\(cards, \{ now, limit: maxExamined,/.test(SRC), true);
 }
-
-if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
-console.log('\nall checks passed');
+// Daily cap counts tagged leads only (2026-12-01: held leads ate the cap, 150 fell to 49).
+(async () => {
+  const cands = Array.from({ length: 300 }, (_, i) => ({ id: i, kind: i % 3 === 0 ? 'hold' : 'tag' }));
+  const seen = [];
+  const r = await br.takeUntilCap(cands, async (c) => { seen.push(c.id); return c.kind; }, 150, 600);
+  check('cap: held leads do not reduce the number tagged', [r.taken, r.held, r.examined], [150, 75, 225]);
+  check('cap: stops as soon as the limit is met', seen.length, 225);
+  const allHeld = Array.from({ length: 1000 }, () => ({ kind: 'hold' }));
+  const h = await br.takeUntilCap(allHeld, async (c) => c.kind, 150, 600);
+  check('cap: maxExamined stops a walk of held leads', [h.taken, h.examined, h.held], [0, 600, 600]);
+  const mixed = [{ kind: 'skip' }, { kind: 'tag' }, { kind: 'skip' }, { kind: 'tag' }];
+  const k = await br.takeUntilCap(mixed, async (c) => c.kind, 5);
+  check('cap: skips do not use a slot, short list ends early', [k.taken, k.skipped, k.examined], [2, 2, 4]);
+  check('cap: default maxExamined is 4x the limit', (await br.takeUntilCap(allHeld, async (c) => c.kind, 10)).examined, 40);
+  if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
+  console.log('\nall checks passed');
+})();
