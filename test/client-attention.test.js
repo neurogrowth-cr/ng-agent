@@ -5,9 +5,12 @@
 // taken on 2026-09-24 (21 urgent, 18 watch, 10 in band); the v2 feed is
 // hand-written to the v2 contract (owner on every item, counts.adminOnly, one
 // fleet item with members), covering the shapes the formatter must handle.
+// A third, also hand-written, is a v2 feed that carries `cleared` (the items
+// whose problem ended, 2026-12-01), for the "Cleared by itself" marks.
 const ca = require('../lib/clientAttention');
 const FEED_V1 = require('./fixtures/client-attention-feed.json');
 const FEED = require('./fixtures/client-attention-feed-v2.json');
+const FEED_CLEARED = require('./fixtures/client-attention-feed-v2-cleared.json');
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -232,5 +235,234 @@ check('10d no feed sends no counts', /🔴|🟠/.test(wbrNoFeed), false);
 check('10e empty feed says nothing is open', ca.formatWbrReminder({ ...FEED, items: [] }).includes('Hoy no hay alertas abiertas.'), true);
 check('10f no banned tokens or em dashes', /undefined|null|NaN|\u2014/.test(wbr + wbrNoFeed), false);
 
-if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
-console.log('\nall checks passed');
+// ── 11. Cleared marks: when a problem ends, Max marks his own alert.
+const NOW_C = new Date('2026-12-01T16:35:00Z'); // 5 minutes after the cleared feed
+const CH = 'C0MARKTECH';
+const rec = (key, postedAt, extra = {}) => ({ key, record: ca.parseAlertRecord(JSON.stringify({ clientName: 'x', code: key.split(':')[2], fingerprint: key.split(':')[3], channel: CH, ts: `${Math.floor(Date.parse(postedAt) / 1000)}.000100`, postedAt, ...extra })) });
+const K_US_1 = 'attention:c-uslegal:linkedin_disconnected:bb00000000w1';
+const K_US_2 = 'attention:c-uslegal:linkedin_disconnected:bb00000000w2';
+const K_PAL = 'attention:c-palantier:campaign_stalled:cc00000000w1';
+const K_STR = 'attention:c-strategia:leads_running_out:dd00000000w1';
+const FLEET_MEMBERS = [['c-action', 'aa0000000001'], ['c-factory', 'aa0000000002'], ['c-licita', 'aa0000000003'], ['c-umc', 'aa0000000004']];
+const K_FLEET = 'attention:fleet:campaign_stalled:f1ee7c0ffee1';
+const fleetRec = (key) => rec(key, '2026-11-27T16:00:00.000Z', { clientName: 'Fleet', fingerprint: 'f1ee7c0ffee1', ts: '1764259200.000100', members: FLEET_MEMBERS });
+const K_REOPEN = 'attention:c-reopen:campaign_stalled:9900000000a1';
+const RECORDS = [
+  rec(K_US_1, '2026-11-24T15:30:00.000Z'),
+  rec(K_US_2, '2026-11-30T13:00:00.000Z'),
+  rec(K_PAL, '2026-11-27T15:00:00.000Z'),
+  rec(K_STR, '2026-11-06T15:00:00.000Z'),
+  fleetRec(K_FLEET),
+  ...FLEET_MEMBERS.map(([id, fp]) => fleetRec(`attention:${id}:campaign_stalled:${fp}`)),
+  rec(K_REOPEN, '2026-11-25T15:30:00.000Z'),
+];
+const keysOf = (plan) => plan.send.map((m) => m.key);
+
+check('11a the cleared feed still passes the feed checks (unknown field ignored)', ca.checkFeed(FEED_CLEARED, NOW_C).ok, true);
+check('11b a feed without `cleared` has nothing to mark', [ca.clearedEntries(FEED).length, ca.planCleared(FEED, RECORDS, new Set())], [0, { send: [], parents: [], overflow: 0, held: 0, check: [] }]);
+const junk = { ...clone(FEED_CLEARED), cleared: [null, 'x', { clientId: 'c1', clientName: 'A', code: 'campaign_stalled', openedAt: 'never', clearedAt: '2026-12-01T10:00:00Z' }, { clientId: 'c1', clientName: 'A', code: 'campaign_stalled', openedAt: '2026-12-01T10:00:00Z' }, { clientId: 'c1', clientName: 'A\nB', code: 'campaign_stalled', openedAt: '2026-11-30T10:00:00Z', clearedAt: '2026-12-01T10:00:00Z' }, { clientId: 'c1', clientName: 'A', code: 'campaign_stalled', openedAt: '2026-12-01T10:00:00Z', clearedAt: '2026-11-30T10:00:00Z' }] };
+check('11c incomplete or impossible cleared entries are dropped', ca.clearedEntries(junk).length, 0);
+check('11d a `cleared` that is not a list reads as empty', ca.clearedEntries({ ...FEED_CLEARED, cleared: 'yes' }).length, 0);
+check('11e cleared key sits apart from the alert key', ca.clearedKey(K_PAL), `attention-cleared:${K_PAL}`);
+check('11f dry-run cleared keys differ from live ones', [ca.clearedKey(K_PAL, { dry: true }), ca.clearedKey(K_PAL, { dry: true }) === ca.clearedKey(K_PAL)], [`attention-cleared-dry:${K_PAL}`, false]);
+
+const planC = ca.planCleared(FEED_CLEARED, RECORDS, new Set());
+check('11g alerts posted while the problem was open are marked, oldest clear first, every week of a long one', keysOf(planC), ['attention:c-action:campaign_stalled:aa0000000001', K_STR, 'attention:c-factory:campaign_stalled:aa0000000002', K_PAL, K_US_1, K_US_2]);
+check('11h each mark carries the entry, where the alert is and its own key', (({ entry, channel, ts, clearedKey, fleet }) => [entry.clientName, channel, ts, clearedKey, fleet])(planC.send.find((m) => m.key === K_PAL)), ['Palantier AI - Carlos Jimenez', CH, `${Date.parse('2026-11-27T15:00:00.000Z') / 1000}.000100`, `attention-cleared:${K_PAL}`, false]);
+const outside = [
+  rec('attention:c-palantier:campaign_stalled:old', '2026-11-20T15:00:00.000Z'), // an earlier problem
+  rec('attention:c-palantier:campaign_stalled:late', '2026-11-30T21:00:00.000Z'), // after it cleared
+  rec('attention:c-palantier:leads_running_out:other', '2026-11-28T15:00:00.000Z'), // another signal
+  rec('attention:c-palantier-2:campaign_stalled:other', '2026-11-28T15:00:00.000Z'), // another client
+];
+check('11i an alert outside the time the problem was open is not matched, nor another signal or client', keysOf(ca.planCleared(FEED_CLEARED, outside, new Set())), []);
+check('11j an alert posted minutes before the dash recorded the start still matches; hours before does not', keysOf(ca.planCleared(FEED_CLEARED, [rec('attention:c-palantier:campaign_stalled:a', '2026-11-27T14:30:00.000Z'), rec('attention:c-palantier:campaign_stalled:b', '2026-11-27T11:00:00.000Z')], new Set())), ['attention:c-palantier:campaign_stalled:a']);
+check('11k a seeded entry accepts alerts up to 30 days before its recorded start', keysOf(ca.planCleared(FEED_CLEARED, [rec('attention:c-strategia:leads_running_out:a', '2026-10-28T15:00:00.000Z'), rec('attention:c-strategia:leads_running_out:b', '2026-10-25T15:00:00.000Z')], new Set())), ['attention:c-strategia:leads_running_out:a']);
+check('11l without `seeded` the same 20-day-old alert is not matched', keysOf(ca.planCleared(FEED_CLEARED, [rec('attention:c-palantier:campaign_stalled:a', '2026-11-07T15:00:00.000Z')], new Set())), []);
+const noMessage = [
+  { key: 'attention:c-palantier:campaign_stalled:legacy', record: ca.parseAlertRecord('Palantier AI - Carlos Jimenez · campaign_stalled') },
+  { key: 'attention:c-palantier:campaign_stalled:seed', record: ca.parseAlertRecord(ca.alertRecord({ clientName: 'Palantier', code: 'campaign_stalled', fingerprint: 'seed' }, null, new Date('2026-11-28T15:00:00Z'))) },
+];
+check('11m legacy records (no post time) and records with no message are skipped', keysOf(ca.planCleared(FEED_CLEARED, noMessage, new Set())), []);
+check('11n an alert already marked is skipped', keysOf(ca.planCleared(FEED_CLEARED, RECORDS, new Set([ca.clearedKey(K_PAL), ca.clearedKey(K_US_1)]))).filter((k) => k === K_PAL || k === K_US_1 || k === K_US_2), [K_US_2]);
+check('11o marks seen only in the dry run are still open when the mode goes live', keysOf(ca.planCleared(FEED_CLEARED, RECORDS, new Set(planC.send.map((m) => ca.clearedKey(m.key, { dry: true }))))).length, planC.send.length);
+check('11p a dry run skips what it already listed', ca.planCleared(FEED_CLEARED, RECORDS, new Set(planC.send.map((m) => ca.clearedKey(m.key, { dry: true }))), { dry: true }).send.length, 0);
+check('11q an alert is held while the same client and signal is open again', [planC.held, keysOf(planC).includes(K_REOPEN)], [1, false]);
+const closed = { ...clone(FEED_CLEARED), items: [] };
+check('11r and marked once it is no longer open', keysOf(ca.planCleared(closed, RECORDS, new Set())).includes(K_REOPEN), true);
+
+// Fleet alerts: one message for several clients. Each cleared client gets a
+// thread reply; the alert itself is edited only when all of them have cleared.
+const fleetMarks = planC.send.filter((m) => m.fleet);
+check('11s partial fleet: a reply per cleared member, the fleet alert is not edited', [fleetMarks.map((m) => m.entry.clientName), fleetMarks.every((m) => m.ts === '1764259200.000100'), planC.parents], [['Action Coach - Jacobo Lau', 'Factory - William Umaña'], true, []]);
+const fullFleet = clone(FEED_CLEARED);
+fullFleet.cleared.push({ clientId: 'c-licita', clientName: 'Licita CR - Kenneth Ramirez', code: 'campaign_stalled', openedAt: '2026-11-27T15:12:00.000Z', clearedAt: '2026-12-01T15:12:00.000Z', seeded: false });
+fullFleet.cleared.push({ clientId: 'c-umc', clientName: 'UMC de Costa Rica - Carmen Mora', code: 'campaign_stalled', openedAt: '2026-11-27T15:12:00.000Z', clearedAt: '2026-11-29T15:12:00.000Z', seeded: false });
+const planFull = ca.planCleared(fullFleet, RECORDS, new Set());
+const memberCleared = FLEET_MEMBERS.map(([id, fp]) => ca.clearedKey(`attention:${id}:campaign_stalled:${fp}`));
+check('11t full fleet: four replies and the fleet alert is edited, dated by the last member to clear', [planFull.send.filter((m) => m.fleet).length, planFull.parents], [4, [{ key: K_FLEET, clearedKey: ca.clearedKey(K_FLEET), channel: CH, ts: '1764259200.000100', memberClearedKeys: memberCleared, clearedAt: '2026-12-01T15:12:00.000Z' }]]);
+check('11u members marked on earlier runs count toward a full fleet', ca.planCleared(fullFleet, RECORDS, new Set(memberCleared.slice(0, 3))).parents.length, 1);
+const allMembersMarked = ca.planCleared(fullFleet, RECORDS, new Set(memberCleared));
+check('11v every member marked but the fleet alert not yet: only the edit is left', [allMembersMarked.send.filter((m) => m.fleet).length, allMembersMarked.parents.length], [0, 1]);
+check('11w a fleet alert already edited is left alone', ca.planCleared(fullFleet, RECORDS, new Set([...memberCleared, ca.clearedKey(K_FLEET)])).parents, []);
+check('11x the plan names every key it needs read first', [K_PAL, K_FLEET, 'attention:c-licita:campaign_stalled:aa0000000003'].every((k) => planC.check.includes(ca.clearedKey(k))), true);
+
+const manyCleared = { ...clone(FEED_CLEARED), items: [], cleared: [] };
+const manyRecords = [];
+for (let k = 0; k < 14; k++) {
+  manyCleared.cleared.push({ clientId: `c-n-${k}`, clientName: `N ${k}`, code: 'campaign_stalled', openedAt: '2026-11-27T15:00:00.000Z', clearedAt: `2026-11-30T${String(k).padStart(2, '0')}:00:00.000Z`, seeded: false });
+  manyRecords.push(rec(`attention:c-n-${k}:campaign_stalled:fp${k}`, '2026-11-27T16:00:00.000Z'));
+}
+const planMany = ca.planCleared(manyCleared, manyRecords, new Set());
+check('11y at most 10 marks per run, the rest wait', [ca.MAX_CLEARED_PER_RUN, planMany.send.length, planMany.overflow, planMany.send[0].entry.clientName], [10, 10, 4, 'N 0']);
+check('11z a fleet alert waits while one of its members is past the cap', ca.planCleared(fullFleet, RECORDS, new Set(), { max: 3 }).parents, []);
+
+// Texts.
+const usEntry = FEED_CLEARED.cleared[0];
+const MENTION_LINE = `React ✅ here when it is handled, 💤 to snooze 3 days, or mark it in Campaign health. ${MENTION}`;
+const original = ca.formatAlert(FEED.items[1], FEED.adminUrl, { mention: MENTION });
+const edited = ca.formatClearedEdit(original, usEntry);
+const replyC = ca.formatClearedReply(usEntry);
+const seededReply = ca.formatClearedReply(FEED_CLEARED.cleared[2]);
+console.log('\n----- cleared preview -----\n' + edited + '\n' + replyC + '\n' + seededReply + '\n---------------------------\n');
+check('12a the edit opens with the clear time in Costa Rica and strikes the original line, link kept', edited, `✅ Cleared by itself (Dec 1, 10:12 AM) · ~🔴 *LinkedIn disconnected* · [client] US Legal - Guido Soto: ${FEED.items[1].reason} → ${FEED.items[1].firstMove}~ <${FEED.adminUrl}|Open>`);
+check('12b the "React" line and the @fulfillment mention are gone', [original.includes(MENTION_LINE), edited.includes('React'), edited.includes('subteam'), edited.includes('\n')], [true, false, false, false]);
+check('12c the edit passes its criteria', ca.validateCleared(edited, { kind: 'edit' }), { ok: true, problems: [] });
+check('12d editing twice changes nothing', ca.formatClearedEdit(edited, usEntry), edited);
+check('12e the thread reply', replyC, '✅ Cleared by itself: US Legal - Guido Soto · LinkedIn disconnected. Open since Nov 24, cleared Dec 1. Nothing to do.');
+check('12f a seeded entry says "before"', seededReply, '✅ Cleared by itself: Strategia - Andrés Morera · Leads running out. Open since before Nov 26, cleared Nov 29. Nothing to do.');
+check('12g replies pass their criteria', FEED_CLEARED.cleared.map((e) => ca.validateCleared(ca.formatClearedReply(e)).ok), FEED_CLEARED.cleared.map(() => true));
+check('12h a fleet alert and a v1 alert edit cleanly too', [ca.formatAlert(FEED.items[0], FEED.adminUrl, { mention: MENTION }), ca.formatAlert(FEED_V1.items[1], FEED_V1.adminUrl)].map((t) => ca.validateCleared(ca.formatClearedEdit(t, usEntry), { kind: 'edit' }).ok), [true, true]);
+check('12i a tilde in the alert cannot break the strike', ca.validateCleared(ca.formatClearedEdit(original.replace('not connected', 'not ~connected~'), usEntry), { kind: 'edit' }).ok, true);
+check('12j an unknown signal keeps the generic name', ca.formatClearedReply({ ...usEntry, code: 'sending_stopped' }).includes(' · Client attention. Open since'), true);
+check('12k broken texts fail', [
+  ca.validateCleared(replyC.replace('Nov 24', 'undefined')).ok,
+  ca.validateCleared(`${replyC} ${MENTION}`).ok,
+  ca.validateCleared('✅ Cleared: something').ok,
+  ca.validateCleared(replyC, { kind: 'edit' }).ok,
+  ca.validateCleared(ca.formatClearedEdit('', usEntry), { kind: 'edit' }).ok,
+  ca.validateCleared(`${edited}\n${MENTION_LINE}`, { kind: 'edit' }).ok,
+], [false, false, false, false, false, false]);
+const clearedRow = JSON.parse(ca.clearedRecord(planC.send.find((m) => m.key === K_PAL), { edited: true }, NOW_C));
+check('12l the saved mark keeps where and when, never a "handled"', [clearedRow.code, clearedRow.channel, clearedRow.clearedAt, clearedRow.edited, clearedRow.markedAt, 'handled' in clearedRow, 'action' in clearedRow], ['campaign_stalled', CH, '2026-11-30T20:42:00.000Z', true, NOW_C.toISOString(), false, false]);
+const dryDm = ca.formatClearedDryRun([{ reply: replyC, edit: edited, link: 'https://example.slack.com/archives/C1/p1' }, { reply: seededReply, note: 'the alert message no longer exists' }], { channel: '#ng-marktech-internal', fleetAlerts: 1, overflow: 2 });
+console.log('\n----- cleared dry run preview -----\n' + dryDm + '\n-----------------------------------\n');
+check('12m the dry-run DM says nothing was edited and lists each alert', [dryDm.split('\n')[0], dryDm.split('\n').filter((l) => l.startsWith('• ')).length], ['[DRY RUN] Client attention: 2 alerts in #ng-marktech-internal would be marked as cleared. Nothing was edited or posted there.', 2]);
+check('12n no banned tokens, mentions or dashes in any cleared text', /undefined|null|NaN|\[object Object\]|<!subteam|\u2014|\u2013| - Cleared/.test(edited + replyC + seededReply + dryDm), false);
+
+// The I/O block in index.js: what it must and must not do.
+const clearedSrc = SRC.slice(SRC.indexOf('// ── Cleared marks'), SRC.indexOf("cron.schedule('*/30 7-19 * * 1-5', wrapCronJob('runClientAttentionAlerts'"));
+const alertsSrc = SRC.slice(SRC.indexOf('async function runClientAttentionAlerts()'), SRC.indexOf('// ── Cleared marks'));
+check('13a the alerts run ends by marking cleared alerts with the feed it already loaded', /await runClientAttentionCleared\(feed\)/.test(alertsSrc), true);
+check('13b the kill switch stops it', /async function runClientAttentionCleared\(feed\) \{\n  if \(clientAttentionDisabled\(\)\) return;/.test(clearedSrc), true);
+check('13c no bot reaction (a bot ✅ would read as handled)', /reactions\.(add|remove)/.test(clearedSrc), false);
+check('13d nothing is written to the dash and nobody is mentioned', [/client-attention\/actions/.test(clearedSrc), /fetch\(/.test(clearedSrc), /fulfillmentMention|subteam/.test(clearedSrc), /reply_broadcast/.test(clearedSrc)], [false, false, false, false]);
+check('13e the only posts are thread replies and the dry-run DM to Ron', (clearedSrc.match(/chat\.postMessage\(\{[^}]*/g) || []).map((c) => (/thread_ts/.test(c) ? 'thread' : /channel: RON_SLACK_ID/.test(c) ? 'ron' : 'other')).sort(), ['ron', 'thread']);
+check('13f live only when CLIENT_ATTENTION_CLEARED_MODE=live, and the Clarity brief tracks the flag', [/process\.env\.CLIENT_ATTENTION_CLEARED_MODE \|\| ''\) === 'live'/.test(SRC), /\{ env: 'CLIENT_ATTENTION_CLEARED_MODE', liveWhen: \(v\) => v === 'live' \}/.test(SRC)], [true, true]);
+check('13g a mark is saved only after Slack took the reply', clearedSrc.indexOf('thread_ts: mark.ts') < clearedSrc.indexOf('saveClientAttentionCleared(mark.clearedKey') && clearedSrc.indexOf('thread_ts: mark.ts') > -1, true);
+
+// ── 14. The marking code itself, run against stubs (no Slack, no database).
+// The block is cut out of index.js and given fake Slack and agent_knowledge.
+function harness({ live = true, disabled = false, rows = RECORDS, updateError = null } = {}) {
+  const store = new Map(rows.map((r) => [r.key, JSON.stringify(r.record)]));
+  const calls = { update: [], post: [], history: 0, reads: 0, log: [] };
+  const messages = new Map();
+  for (const r of rows) {
+    if (!r.record.ts || messages.has(r.record.ts)) continue;
+    messages.set(r.record.ts, { ts: r.record.ts, text: ca.formatAlert(FEED.items[1], FEED.adminUrl, { mention: MENTION }), metadata: { event_type: 'client_attention_alert', event_payload: {} } });
+  }
+  const state = { updateError };
+  const slack = { client: {
+    conversations: { history: async ({ latest }) => { calls.history += 1; return { messages: messages.has(latest) ? [messages.get(latest)] : [] }; } },
+    chat: {
+      update: async (args) => { if (state.updateError) throw state.updateError; calls.update.push(args); messages.get(args.ts).text = args.text; return { ok: true }; },
+      postMessage: async (args) => { if (state.failPost && state.failPost.test(args.text)) throw new Error('reply failed'); calls.post.push(args); return { ok: true, channel: args.channel, ts: '1.1' }; },
+      getPermalink: async ({ message_ts }) => ({ permalink: `https://example.slack.com/p${message_ts}` }),
+    },
+  } };
+  const query = () => {
+    const f = {};
+    const q = {
+      select: () => q, eq: () => q, gte: () => q, order: () => q,
+      like: (_c, pattern) => { f.prefix = pattern.replace('%', ''); return q; },
+      in: (_c, keys) => { f.keys = keys; return q; },
+      range: (from, to) => { f.range = [from, to]; return q; },
+      then: (resolve) => {
+        calls.reads += 1;
+        let keys = [...store.keys()].filter((k) => (f.keys ? f.keys.includes(k) : k.startsWith(f.prefix))).sort();
+        if (f.range) keys = keys.slice(f.range[0], f.range[1] + 1);
+        resolve({ data: keys.map((k) => ({ key: k, value: store.get(k) })), error: null });
+      },
+    };
+    return q;
+  };
+  const run = new Function('slack', 'supabase', 'clientAttention', 'upsertKnowledge', 'logActivity', 'RON_SLACK_ID', 'CLIENT_ATTENTION_CHANNEL', 'clientAttentionDisabled', 'clientAttentionClearedLive',
+    `${clearedSrc}\nreturn runClientAttentionCleared;`)(
+    slack, { from: query }, ca,
+    async (_category, key, value) => { store.set(key, value); return 'Knowledge saved'; },
+    (entry) => calls.log.push(entry), 'URON', '#ng-marktech-internal', () => disabled, () => live);
+  return { run, calls, store, state, messages };
+}
+const clearedKeysIn = (store, prefix = 'attention-cleared:') => [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
+const quiet = (fn) => async (...args) => { const e = console.error; console.error = () => {}; try { return await fn(...args); } finally { console.error = e; } };
+
+(async () => {
+  const one = { ...clone(FEED_CLEARED), items: [], cleared: [FEED_CLEARED.cleared[1]] }; // Palantier only
+  const palTs = RECORDS.find((r) => r.key === K_PAL).record.ts;
+
+  const a = harness();
+  await a.run(one);
+  check('14a live: the alert is edited once, in place, text only (Slack keeps the metadata)', [a.calls.update.length, Object.keys(a.calls.update[0]).sort(), a.calls.update[0].ts, ca.validateCleared(a.calls.update[0].text, { kind: 'edit' }).ok], [1, ['channel', 'text', 'ts'], palTs, true]);
+  check('14b live: one reply, in the thread of the alert, no mention', a.calls.post.map((c) => [c.channel, c.thread_ts, c.text]), [[CH, palTs, '✅ Cleared by itself: Palantier AI - Carlos Jimenez · Campaign stalled. Open since Nov 27, cleared Nov 30. Nothing to do.']]);
+  check('14c live: the mark is saved under its own key and the alert row is untouched', [clearedKeysIn(a.store), a.store.get(K_PAL) === JSON.stringify(RECORDS.find((r) => r.key === K_PAL).record)], [[ca.clearedKey(K_PAL)], true]);
+  await a.run(one);
+  check('14d a second run does nothing more', [a.calls.update.length, a.calls.post.length], [1, 1]);
+
+  const b = harness({ updateError: new Error('ratelimited') });
+  await quiet(b.run)(one);
+  check('14e a failed edit: no reply, no mark saved, the failure is logged', [b.calls.post.length, clearedKeysIn(b.store), b.calls.log.some((l) => l.status === 'error' && /ratelimited/.test(l.error_message))], [0, [], true]);
+  b.state.updateError = null;
+  await b.run(one);
+  check('14f and it is tried again on the next run', [b.calls.update.length, b.calls.post.length, clearedKeysIn(b.store)], [1, 1, [ca.clearedKey(K_PAL)]]);
+
+  const refused = Object.assign(new Error('An API error occurred: edit_window_closed'), { data: { error: 'edit_window_closed' } });
+  const c = harness({ updateError: refused });
+  await c.run(one);
+  check('14g an edit Slack refuses for good still gets the reply, and the mark says it was not edited', [c.calls.post.length, JSON.parse(c.store.get(ca.clearedKey(K_PAL))).edited], [1, false]);
+
+  const d = harness({ live: false });
+  await d.run(one);
+  check('14h dry run: nothing edited, nothing posted in the channel, one DM to Ron', [d.calls.update.length, d.calls.post.map((p) => [p.channel, 'thread_ts' in p, p.text.startsWith('[DRY RUN] Client attention: 1 alert in #ng-marktech-internal would be marked as cleared.')])], [0, [['URON', false, true]]]);
+  check('14i dry run: its own key, so going live still marks the alert', [clearedKeysIn(d.store), clearedKeysIn(d.store, 'attention-cleared-dry:')], [[], [ca.clearedKey(K_PAL, { dry: true })]]);
+  await d.run(one);
+  check('14j dry run: the same alert is not listed twice', d.calls.post.length, 1);
+
+  const e = harness();
+  await e.run({ ...clone(FEED_CLEARED), items: [] });
+  check('14k partial fleet: a reply per cleared member in the fleet thread, the fleet alert is not edited', [e.calls.post.filter((p) => p.thread_ts === '1764259200.000100').length, e.calls.update.some((u) => u.ts === '1764259200.000100')], [2, false]);
+  await e.run({ ...fullFleet, items: [] });
+  check('14l full fleet: the other two replies, then the fleet alert is edited once', [e.calls.post.filter((p) => p.thread_ts === '1764259200.000100').length, e.calls.update.filter((u) => u.ts === '1764259200.000100').length, e.store.has(ca.clearedKey(K_FLEET))], [4, 1, true]);
+  check('14m nothing is ever posted at the channel top level', e.calls.post.every((p) => p.thread_ts), true);
+
+  const e2 = harness();
+  e2.state.failPost = /Licita/;
+  await quiet(e2.run)({ ...fullFleet, items: [] });
+  check('14l2 full fleet with one reply failing: the fleet alert waits for it', [e2.calls.post.filter((p) => p.thread_ts === '1764259200.000100').length, e2.calls.update.some((u) => u.ts === '1764259200.000100')], [3, false]);
+  e2.state.failPost = null;
+  await e2.run({ ...fullFleet, items: [] });
+  check('14l3 and is edited on the run where the last reply lands', [e2.calls.post.filter((p) => p.thread_ts === '1764259200.000100').length, e2.calls.update.filter((u) => u.ts === '1764259200.000100').length], [4, 1]);
+
+  const f = harness({ disabled: true });
+  await f.run(one);
+  check('14n the kill switch stops it before any read', [f.calls.reads, f.calls.update.length, f.calls.post.length], [0, 0, 0]);
+  const g = harness();
+  await g.run(FEED);
+  check('14o a feed without `cleared` costs no read at all', [g.calls.reads, g.calls.history], [0, 0]);
+  const h = harness({ rows: RECORDS.filter((r) => r.key !== K_PAL).concat([{ key: K_PAL, record: { ...RECORDS.find((r) => r.key === K_PAL).record, ts: '9.9' } }]) });
+  h.messages.delete('9.9');
+  await h.run(one);
+  check('14p an alert that was deleted is not replied to, and is not tried again', [h.calls.update.length, h.calls.post.length, /no longer exists/.test(h.store.get(ca.clearedKey(K_PAL)))], [0, 0, true]);
+
+  if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
+  console.log('\nall checks passed');
+})().catch((err) => { console.error(err); process.exit(1); });

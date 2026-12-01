@@ -1,0 +1,72 @@
+{
+ "contractVersion": 2,
+ "generatedAt": "2026-12-01T16:30:00.000Z",
+ "counts": { "urgent": 1, "watch": 0, "adminOnly": 3 },
+ "inBand": 20,
+ "adminUrl": "https://dash.neurogrowth.io/admin/campaign-health",
+ "items": [
+  {
+   "clientId": "c-reopen",
+   "clientName": "Brújula - Ana Vargas",
+   "code": "campaign_stalled",
+   "level": "urgent",
+   "owner": "ours",
+   "reason": "No campaign has sent since Nov 30",
+   "firstMove": "Check the campaign in Prosp and restart it.",
+   "fingerprint": "9900000000a2",
+   "tier": "rolex",
+   "count": null,
+   "triggerDay": "2026-12-01"
+  }
+ ],
+ "cleared": [
+  {
+   "clientId": "c-uslegal",
+   "clientName": "US Legal - Guido Soto",
+   "code": "linkedin_disconnected",
+   "openedAt": "2026-11-24T15:12:00.000Z",
+   "clearedAt": "2026-12-01T16:12:00.000Z",
+   "seeded": false
+  },
+  {
+   "clientId": "c-palantier",
+   "clientName": "Palantier AI - Carlos Jimenez",
+   "code": "campaign_stalled",
+   "openedAt": "2026-11-27T14:42:00.000Z",
+   "clearedAt": "2026-11-30T20:42:00.000Z",
+   "seeded": false
+  },
+  {
+   "clientId": "c-strategia",
+   "clientName": "Strategia - Andrés Morera",
+   "code": "leads_running_out",
+   "openedAt": "2026-11-26T18:12:00.000Z",
+   "clearedAt": "2026-11-29T15:12:00.000Z",
+   "seeded": true
+  },
+  {
+   "clientId": "c-action",
+   "clientName": "Action Coach - Jacobo Lau",
+   "code": "campaign_stalled",
+   "openedAt": "2026-11-27T15:12:00.000Z",
+   "clearedAt": "2026-11-28T17:42:00.000Z",
+   "seeded": false
+  },
+  {
+   "clientId": "c-factory",
+   "clientName": "Factory - William Umaña",
+   "code": "campaign_stalled",
+   "openedAt": "2026-11-27T15:12:00.000Z",
+   "clearedAt": "2026-11-30T14:12:00.000Z",
+   "seeded": false
+  },
+  {
+   "clientId": "c-reopen",
+   "clientName": "Brújula - Ana Vargas",
+   "code": "campaign_stalled",
+   "openedAt": "2026-11-25T15:12:00.000Z",
+   "clearedAt": "2026-11-30T15:12:00.000Z",
+   "seeded": false
+  }
+ ]
+}
