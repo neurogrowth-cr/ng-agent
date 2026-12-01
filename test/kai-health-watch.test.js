@@ -368,6 +368,13 @@ function digestData({ yesterday, baseline, extra = {} }) {
 
   // A prospect's no closed by Kai is the normal path: not a skip, not a missing Slack post.
 check('a reply put back by hand after an outage is not a lost reply', [/l\.metadata->>'recovered' IS NULL/.test(kai.SQL.missedReplies), /l\.event_data->'eventData'->>'recoveredFrom' IS NULL/.test(kai.SQL.missedReplies)], [true, true]);
+check('a late webhook Kai logged as a duplicate is not a lost reply', [
+  /d\.event = 'duplicate_ignored'/.test(kai.SQL.missedReplies),
+  /JOIN prosp_reply_queue dq ON dq\.id = d\.queue_id/.test(kai.SQL.missedReplies),
+  // Same lead and same window as the Kai row check, so a duplicate logged for another lead never hides a lost reply.
+  /d\.created_at BETWEEN l\.created_at - interval '10 minutes' AND l\.created_at \+ interval '30 minutes'/.test(kai.SQL.missedReplies),
+  /dq\.raw_payload->'eventData'->>'lead' = l\.prospect_id/.test(kai.SQL.missedReplies),
+], [true, true, true, true]);
 check('decline closes are not counted as skipped', /status = 'skipped' AND COALESCE\(status_reason, ''\) NOT IN \('prospect_declined'/.test(kai.DIGEST_SQL.daily), true);
 check('a sent decline close is not a divergence', /status_reason, ''\) <> 'decline_close'/.test(kai.DIGEST_SQL.divergence), true);
 check('an auto-reply waiting for its send time is not a divergence', /q\.send_after IS NOT NULL/.test(kai.DIGEST_SQL.divergence), true);
