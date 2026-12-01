@@ -20105,6 +20105,9 @@ const clientAttentionLive = () => String(process.env.CLIENT_ATTENTION_MODE || ''
 // Uptime alerts (plan-of-record UPDATE 2026-10-26) start as a dry run to Ron
 // whatever CLIENT_ATTENTION_MODE says; Ron sets CLIENT_ATTENTION_ALERTS_MODE=live.
 const clientAttentionAlertsLive = () => String(process.env.CLIENT_ATTENTION_ALERTS_MODE || '') === 'live';
+// Cleared marks (plan-of-record UPDATE 2026-12-01) have their own switch:
+// anything but CLIENT_ATTENTION_CLEARED_MODE=live is a dry run to Ron.
+const clientAttentionClearedLive = () => String(process.env.CLIENT_ATTENTION_CLEARED_MODE || '') === 'live';
 
 async function fetchClientAttentionFeed() {
   const secret = String(process.env.CLIENT_ATTENTION_FEED_SECRET || '').trim();
@@ -20317,6 +20320,185 @@ async function runClientAttentionAlerts() {
   if (overflow > 0) await postClientAttention(clientAttention.formatAlertOverflow(overflow, feed.adminUrl), null, { live });
   logActivity({ event_type: 'report', event_source: 'cron', action: 'runClientAttentionAlerts', status: 'ok',
     output: { live, items: feed.items.length, urgent: urgent.length, sent: send.length, overflow } });
+  // Same feed, second job: mark the alerts whose problem ended.
+  await runClientAttentionCleared(feed).catch((err) => {
+    console.error('[client-attention] cleared marks failed:', err.message);
+    logActivity({ event_type: 'alert', event_source: 'cron', action: 'clientAttention:cleared', status: 'error', error_message: err.message });
+  });
+}
+
+// ── Cleared marks (plan-of-record UPDATE 2026-12-01) ────────────────────────
+// When a problem ends, the dash lists it under feed.cleared and Max marks his
+// own alert for it: the alert is edited to read "Cleared by itself" (original
+// line struck through, the "React" line gone) and gets one thread reply.
+// Nothing is posted at the channel top level and nobody is mentioned. Max
+// never tells the dash an item was handled: cleared lives in the dash's own
+// record. No bot ✅ either, because handleClientAttentionReaction reads a bot
+// ✅ as "already handled" and would then ignore a person's ✅.
+// Which alerts match is decided in lib/clientAttention.js (planCleared). A
+// mark is remembered under its own key (attention-cleared:<alert key>) and
+// only after Slack accepted it, so a failed edit or reply is tried again on
+// the next run. At most 10 marks per run. Only alerts posted live are marked
+// (keys 'attention:'), never the dry-run DMs. Dry run (the default): one DM
+// to Ron listing what would be marked, with its own keys.
+const CLIENT_ATTENTION_CLEARED_PAGE = 1000;
+// Slack refuses the edit for good (the workspace edit window, or the message
+// is not Max's to edit): the thread reply still goes, the mark is saved.
+const CLIENT_ATTENTION_EDIT_REFUSED = new Set(['edit_window_closed', 'cant_update_message']);
+// Marks made by this process. If saving a mark fails after Slack took the
+// reply, this keeps the next run from replying again.
+const clientAttentionClearedDone = new Set();
+
+async function clientAttentionAlertRecordsSince(sinceMs) {
+  const since = new Date(sinceMs).toISOString();
+  const records = [];
+  for (let page = 0; page < 10; page++) {
+    const from = page * CLIENT_ATTENTION_CLEARED_PAGE;
+    const { data, error } = await supabase.from('agent_knowledge')
+      .select('key, value').eq('category', 'alert').like('key', 'attention:%').gte('updated_at', since)
+      .order('key', { ascending: true }).range(from, from + CLIENT_ATTENTION_CLEARED_PAGE - 1);
+    if (error) throw new Error(`agent_knowledge read failed: ${error.message}`);
+    for (const r of data || []) records.push({ key: r.key, record: clientAttention.parseAlertRecord(r.value) });
+    if (!data || data.length < CLIENT_ATTENTION_CLEARED_PAGE) break;
+  }
+  return records;
+}
+
+async function clientAttentionExistingKeys(keys) {
+  const found = new Set();
+  for (let i = 0; i < keys.length; i += 50) {
+    const { data, error } = await supabase.from('agent_knowledge').select('key').eq('category', 'alert').in('key', keys.slice(i, i + 50));
+    if (error) throw new Error(`agent_knowledge read failed: ${error.message}`);
+    for (const r of data || []) found.add(r.key);
+  }
+  return found;
+}
+
+// Reads Max's alert back (the way the reaction handler does) and builds the
+// edited text. Returns { text } when there is an edit to send, { already }
+// when the alert already reads as cleared, { note } when the edit would not
+// pass its checks, or { skip, note } when the message must not be touched at
+// all (it is gone, or it is not an alert). Throws only when Slack could not
+// be read.
+async function clientAttentionClearedEdit(channel, ts, clearedAt) {
+  const hist = await slack.client.conversations.history({ channel, latest: ts, limit: 1, inclusive: true, include_all_metadata: true });
+  const msg = hist.messages && hist.messages[0];
+  if (!msg || msg.ts !== ts) return { skip: true, note: 'the alert message no longer exists' };
+  if (msg.metadata?.event_type !== 'client_attention_alert') return { skip: true, note: 'the message is not a client attention alert' };
+  const text = clientAttention.formatClearedEdit(msg.text, { clearedAt });
+  if (text === msg.text) return { already: true };
+  const verdict = clientAttention.validateCleared(text, { kind: 'edit' });
+  if (!verdict.ok) return { note: `edit not sent: ${verdict.problems.join('; ')}` };
+  return { text };
+}
+
+// Sends the edit. chat.update keeps the message metadata when none is passed
+// (Slack docs, chat.update: "the message's previous metadata will be
+// retained"), so a later ✅ on the alert still maps to its item.
+async function clientAttentionSendClearedEdit(channel, ts, edit) {
+  if (edit.already) return { edited: true };
+  if (!edit.text) return { edited: false, note: edit.note };
+  try {
+    await slack.client.chat.update({ channel, ts, text: edit.text });
+    return { edited: true };
+  } catch (err) {
+    const code = err && err.data && err.data.error;
+    if (CLIENT_ATTENTION_EDIT_REFUSED.has(code)) return { edited: false, note: `Slack refused the edit (${code})` };
+    throw err;
+  }
+}
+
+async function saveClientAttentionCleared(key, value) {
+  clientAttentionClearedDone.add(key);
+  const saved = await upsertKnowledge('alert', key, value);
+  if (!String(saved).startsWith('Knowledge saved')) throw new Error(saved);
+}
+
+async function runClientAttentionCleared(feed) {
+  if (clientAttentionDisabled()) return;
+  const entries = clientAttention.clearedEntries(feed);
+  if (entries.length === 0) return;
+  const live = clientAttentionClearedLive();
+  const dry = !live;
+
+  const records = await clientAttentionAlertRecordsSince(clientAttention.clearedLookback(entries));
+  const first = clientAttention.planCleared(feed, records, new Set(), { max: Infinity, dry });
+  if (first.check.length === 0) return;
+  const marked = await clientAttentionExistingKeys(first.check);
+  for (const k of clientAttentionClearedDone) marked.add(k);
+  const plan = clientAttention.planCleared(feed, records, marked, { dry });
+  if (plan.send.length === 0 && plan.parents.length === 0) return;
+
+  const failures = [];
+  const fail = (what, err) => {
+    failures.push(`${what}: ${err.message}`);
+    console.error(`[client-attention] cleared mark failed (${what}): ${err.message}`);
+    logActivity({ event_type: 'alert', event_source: 'cron', action: 'clientAttention:cleared', status: 'error', error_message: `${what}: ${err.message}` });
+  };
+
+  if (dry) {
+    const previews = [];
+    const listed = [];
+    for (const mark of plan.send) {
+      const reply = clientAttention.formatClearedReply(mark.entry);
+      const verdict = clientAttention.validateCleared(reply);
+      if (!verdict.ok) { fail(mark.entry.clientName, new Error(verdict.problems.join('; '))); continue; }
+      try {
+        const edit = mark.fleet ? {} : await clientAttentionClearedEdit(mark.channel, mark.ts, mark.entry.clearedAt);
+        const link = edit.skip ? null : await slack.client.chat.getPermalink({ channel: mark.channel, message_ts: mark.ts }).then((r) => r.permalink).catch(() => null);
+        previews.push({ reply, edit: edit.text || null, link, note: edit.note || (edit.already ? 'the alert already reads as cleared' : null) });
+        listed.push({ key: mark.clearedKey, value: clientAttention.clearedRecord(mark, { edited: false, note: 'dry run' }) });
+      } catch (err) { fail(mark.entry.clientName, err); }
+    }
+    const done = new Set([...marked, ...listed.map((l) => l.key)]);
+    const parents = plan.parents.filter((p) => p.memberClearedKeys.every((k) => done.has(k)));
+    if (previews.length === 0 && parents.length === 0) return;
+    await slack.client.chat.postMessage({
+      channel: RON_SLACK_ID, unfurl_links: false,
+      text: clientAttention.formatClearedDryRun(previews, { channel: CLIENT_ATTENTION_CHANNEL, fleetAlerts: parents.length, overflow: plan.overflow }),
+    });
+    for (const l of listed) await saveClientAttentionCleared(l.key, l.value).catch((err) => fail('saving a dry-run mark', err));
+    for (const p of parents) await saveClientAttentionCleared(p.clearedKey, clientAttention.clearedRecord(p, { edited: false, note: 'dry run, fleet alert' })).catch((err) => fail('saving a dry-run mark', err));
+    logActivity({ event_type: 'report', event_source: 'cron', action: 'runClientAttentionCleared', status: failures.length ? 'error' : 'ok',
+      output: { live, listed: listed.length, fleetAlerts: parents.length, overflow: plan.overflow, held: plan.held, failures: failures.length } });
+    return;
+  }
+
+  let done = 0;
+  for (const mark of plan.send) {
+    const reply = clientAttention.formatClearedReply(mark.entry);
+    const verdict = clientAttention.validateCleared(reply);
+    if (!verdict.ok) { fail(mark.entry.clientName, new Error(verdict.problems.join('; '))); continue; }
+    try {
+      // A fleet member only gets the reply; the fleet alert is edited below,
+      // once every client in it has cleared.
+      let outcome = { edited: false };
+      let skip = false;
+      if (!mark.fleet) {
+        const edit = await clientAttentionClearedEdit(mark.channel, mark.ts, mark.entry.clearedAt);
+        skip = edit.skip === true;
+        outcome = await clientAttentionSendClearedEdit(mark.channel, mark.ts, edit);
+      }
+      if (!skip) await slack.client.chat.postMessage({ channel: mark.channel, thread_ts: mark.ts, text: reply, unfurl_links: false });
+      await saveClientAttentionCleared(mark.clearedKey, clientAttention.clearedRecord(mark, outcome));
+      marked.add(mark.clearedKey);
+      done += 1;
+    } catch (err) { fail(mark.entry.clientName, err); }
+  }
+
+  let fleetAlerts = 0;
+  for (const parent of plan.parents) {
+    if (!parent.memberClearedKeys.every((k) => marked.has(k))) continue;
+    try {
+      const edit = await clientAttentionClearedEdit(parent.channel, parent.ts, parent.clearedAt);
+      const outcome = await clientAttentionSendClearedEdit(parent.channel, parent.ts, edit);
+      await saveClientAttentionCleared(parent.clearedKey, clientAttention.clearedRecord(parent, outcome));
+      fleetAlerts += 1;
+    } catch (err) { fail('fleet alert', err); }
+  }
+
+  logActivity({ event_type: 'report', event_source: 'cron', action: 'runClientAttentionCleared', status: failures.length ? 'error' : 'ok',
+    output: { live, marked: done, fleetAlerts, overflow: plan.overflow, held: plan.held, failures: failures.length } });
 }
 cron.schedule('*/30 7-19 * * 1-5', wrapCronJob('runClientAttentionAlerts', async () => { await runClientAttentionAlerts(); }), { timezone: 'America/Costa_Rica' });
 console.log('Registered static cron: client attention uptime alerts (*/30 7-19 * * 1-5 CR)');
@@ -26016,6 +26198,7 @@ const CLARITY_GMAIL_CAP = 100; // per inbox, 200 across both (spec 4b)
 const CLARITY_FLAGS = [
   { env: 'OPEN_DEAL_SWEEP_MODE', liveWhen: (v) => v === 'live' },
   { env: 'CLIENT_ATTENTION_ALERTS_MODE', liveWhen: (v) => v === 'live' },
+  { env: 'CLIENT_ATTENTION_CLEARED_MODE', liveWhen: (v) => v === 'live' },
   { env: 'GUARDIAN_MODE', liveWhen: (v) => v === 'draft' || v === 'live' },
 ];
 
