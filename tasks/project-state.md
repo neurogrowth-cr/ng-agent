@@ -1515,3 +1515,9 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - **Unchanged:** Max never marks anything handled and writes nothing to the dash for a cleared item; the three signals, channel, schedule, ✅ and 💤.
 - **Check:** `node --check index.js`; all 107 test files green, 65 new checks in `test/client-attention.test.js` with fixture `client-attention-feed-v2-cleared.json`. After the deploy: cron registered and health server up in the Railway log. The dash table was applied 12-01 22:04 UTC with Ron's word.
 - **Not verified:** a real clear of a live alert (needs a real problem to end after go-live); the first dry-run DM.
+
+## 2026-12-02: The inbox watch check follows AXON's 5 minute schedule ([PR #571](https://github.com/neurogrowth-cr/ng-agent/pull/571))
+- **Why:** AXON's inbox watch runs every 5 minutes since 2026-12-02 (ng-axon #458, plan of record UPDATE 2026-12-02, strategy #179; Ron: "Yes, 5 minutes"). Max's check still waited 35 minutes, the figure for a 10 minute schedule, and its alert said "Debe correr cada 10 minutos".
+- **Change:** `INBOX_WATCH_STALE_MS` in `lib/axonHealth.js` is 20 minutes: three missed runs plus the time a run takes, so one or two skipped runs never alert. The alert says "Debe correr cada 5 minutos entre las 06:00 y las 20:59." Unchanged: the clock starts at 06:00 Costa Rica, one alert per outage, the recovery line, quiet at night. Max polls AXON every 10 minutes, so a stopped watch is said 20 to 30 minutes after its last run.
+- **Tests:** `test/axon-inbox-watch.test.js` moved to the new figure (19 minutes ok, 20 and 21 stale, the morning stale at 06:20 with no run, exact strings); all 107 test files green. Merged `c8ba983`, deployed 2026-12-03 00:05 UTC.
+
