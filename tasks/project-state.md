@@ -1521,3 +1521,10 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - **Change:** `INBOX_WATCH_STALE_MS` in `lib/axonHealth.js` is 20 minutes: three missed runs plus the time a run takes, so one or two skipped runs never alert. The alert says "Debe correr cada 5 minutos entre las 06:00 y las 20:59." Unchanged: the clock starts at 06:00 Costa Rica, one alert per outage, the recovery line, quiet at night. Max polls AXON every 10 minutes, so a stopped watch is said 20 to 30 minutes after its last run.
 - **Tests:** `test/axon-inbox-watch.test.js` moved to the new figure (19 minutes ok, 20 and 21 stale, the morning stale at 06:20 with no run, exact strings); all 107 test files green. Merged `c8ba983`, deployed 2026-12-03 00:05 UTC.
 
+
+
+## 2026-12-02: cleared marks on client attention alerts are live (#569 env set)
+- `CLIENT_ATTENTION_CLEARED_MODE=live` set on ng-pm-MAX on 2026-12-03 02:00 UTC (2026-12-02 20:00 CR) with Ron's go ("Go live"), after the dry run matched the dash record 2 of 2 with 0 failures: Selva `linkedin_disconnected` (cleared 12-01 23:12 UTC, listed 23:30, alert of 11-30) and CR Fishing Charters `leads_running_out` (cleared 12-02 23:42 UTC, listed 12-03 00:00, alert of 11-27). The dash record had run 56 passes with no failed pass and no duplicate.
+- Dry-run marks use `attention-cleared-dry:` keys, so the first live run (2026-12-03 07:00 CR) marks those two alerts for real: the alert is edited to "✅ Cleared by itself" and gets one thread reply, no mention.
+- Known, accepted: an item already open when the record began (`seeded`) matches every alert Max posted for that client and signal in the last 30 days, so a client with several old alerts gets them all marked when it clears (cap 10 a run). Not seen in dry run yet.
+- Not verified: a real edit in the channel (first one expected 2026-12-03 07:00 CR). To turn it off: unset the variable or set it to anything but `live`.
