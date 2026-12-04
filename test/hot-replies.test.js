@@ -83,6 +83,11 @@ const burst = [phone(t0, '¿Podría darme contexto?'), inMsg(t0 + MIN, 'Hago ter
 const ab = hr.analyzeThread(burst.slice().reverse(), {}); // newest-first input, as GHL returns it
 check('2h three messages in a row are one ladder anchored on the first', [ab.anchorId, ab.newestId, ab.waitingCount], [burst[1].id, burst[3].id, 3]);
 check('2i a lead who never got an answer waits from their first message', hr.analyzeThread([inMsg(t0, 'Hola')], {}).anchorAt, t0);
+// 2026-12-03: an email reply is a lead message only where the caller asks for it.
+const emailReply = [{ ...inMsg(t0, 'Si estoy interesado', 'TYPE_EMAIL'), source: 'workflow' }];
+check('2j hot reply alerts still ignore email replies', hr.analyzeThread(emailReply, {}), null);
+check('2k leadChannels with TYPE_EMAIL reads an email reply', hr.analyzeThread(emailReply, { leadChannels: new Set([...hr.LEAD_CHANNELS, 'TYPE_EMAIL']) }).channel, 'TYPE_EMAIL');
+check('2l default lead channels unchanged', [...hr.LEAD_CHANNELS], ['TYPE_WHATSAPP', 'TYPE_INSTAGRAM', 'TYPE_FACEBOOK']);
 
 // ── 3. Classifier prompt and verdict parsing ────────────────────────────────
 const prompt = hr.buildClassifierPrompt({ contactName: 'Lead', tail: alejandro, callBooked: true });

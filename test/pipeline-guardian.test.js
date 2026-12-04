@@ -452,6 +452,9 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   check('a question (hot) is never auto', pg.autoReplyDue(r({ intent: 'question' }), now), false);
   check('an invalid draft is never auto', pg.autoReplyDue(r({ problems: 'uses tú' }), now), false);
   check('a signal is never auto', pg.autoReplyDue(r({ kind: 'signal', status: 'signal' }), now), false);
+  // Email replies are never sent on Max's own (2026-12-03).
+  check('an email reply card is never auto', [pg.autoReplyDue(r({ channel: 'email' }), now), pg.autoReplyWaitMs(r({ channel: 'email' }))], [false, null]);
+  check('a WhatsApp reply card is still auto', pg.autoReplyDue(r({ channel: 'whatsapp' }), now), true);
   // Second read and first reply only (Ron, 2026-11-19).
   // Running chats (Ron, 2026-11-24): 1 h instead of 15 min, same gates.
   check('running chat at 16 min is not due yet', pg.autoReplyDue(r({ last_error: 'revisado' }), now), false);
@@ -506,6 +509,53 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   check('a hand-written message without Hola still counts as greeted', pg.alreadyGreeted([msg(1, 'outbound', 'Como vamos brother?', { source: 'app' })], t0 + 3600e3), true);
   check('a workflow send without Hola does not', pg.alreadyGreeted([msg(1, 'outbound', 'Bienvenido al canal', { source: 'workflow' })], t0 + 3600e3), false);
   check('thread shows the doubt', pg.replyDraftThread({ draft: 'Hola', problems: [], doubt: 'pregunta algo que ya contestó' }).includes('⚠️ Max no está seguro: pregunta algo que ya contestó'), true);
+}
+
+// ── email replies from backlog leads (2026-12-03) ──
+{
+  // GHL keeps the email thread as one message; when the lead answers it turns
+  // inbound, keeps source 'workflow' and carries the reply above the quote.
+  const html = '<div dir="ltr">Buen dia<br>Si estoy interesado. A cambio de que?</div><br><div class="gmail_quote"><div dir="ltr" class="gmail_attr">El jue, 3 dic 2026 a las 9:32, Sebastián de NeuroGrowth (&lt;contact@example.test&gt;) escribió:<br></div><blockquote>Una pregunta corta. Hola Abel, me gustaría entender si usted sigue estando interesado</blockquote></div>';
+  check('email reply text: reply only, no quote, no HTML', pg.emailReplyText(html), 'Buen dia\nSi estoy interesado. A cambio de que?');
+  check('email reply text: plain one-line body with the header inline', pg.emailReplyText('si claro es de mi total interes El mié, 25 nov 2026 a las 9:33, Sebastián de NeuroGrowth ( a@example.test ) escribió: Una pregunta corta.'), 'si claro es de mi total interes');
+  check('email reply text: English header and > lines', pg.emailReplyText('Not now, thanks\n\nOn Wed, Dec 3, 2026 at 9:33 AM Sebastián wrote:\n> Hola'), 'Not now, thanks');
+  check('email reply text: Outlook header', pg.emailReplyText('Por el momento no\nDe: Sebastián de NeuroGrowth\nEnviado: jueves\nAsunto: Sigue interesado?'), 'Por el momento no');
+  check('email reply text: nothing to cut stays as is', pg.emailReplyText('<p>Hola, me interesa</p>'), 'Hola, me interesa');
+  const thread = pg.cleanEmailBodies([
+    { id: 'e1', direction: 'inbound', messageType: 'TYPE_EMAIL', source: 'workflow', body: html, dateAdded: at(40 * MIN) },
+    { id: 'w1', direction: 'outbound', messageType: 'TYPE_WHATSAPP', source: 'app', body: 'Hola <b>x</b>', dateAdded: at(3 * DAY) },
+  ]);
+  check('clean bodies: only email bodies change', [thread[0].body, thread[1].body], ['Buen dia\nSi estoy interesado. A cambio de que?', 'Hola <b>x</b>']);
+  const ts = pg.threadState(thread, { isAutomatedBody: () => false });
+  check('an email reply with source workflow is the lead speaking last', [ts.leadSpokeLast, ts.channel], [true, 'email']);
+  const an = hr.analyzeThread(thread, { isAutomatedBody: () => false, leadChannels: pg.GUARDIAN_LEAD_CHANNELS });
+  check('the guardian analyzes it and quotes the reply only', [an && an.channel, an && an.quote], ['TYPE_EMAIL', 'Buen dia\nSi estoy interesado. A cambio de que?']);
+  const d = (o) => pg.decideAction({ analysis: an, signals: {}, thread: ts, contact: { email: 'x@example.test', phone: '+506' }, stageId: S.STRIKE_1, now: NOW, ...o });
+  check('hot email reply → signal to Sebastián on email', [d({ verdict: 'hot', intent: 'interested' }).kind, d({ verdict: 'hot', intent: 'interested' }).channel], ['signal', 'email']);
+  check('"not for now" by email → signal to Sebastián', [d({ verdict: 'normal', intent: 'objection_timing' }).kind, d({ verdict: 'normal', intent: 'objection_timing' }).channel], ['signal', 'email']);
+  check('an unsubscribe by email → stop', d({ verdict: 'normal', intent: 'unsubscribe' }).kind, 'stop');
+  check('a reply that starts with "El" is not cut', pg.emailReplyText('El precio me interesa, cuánto cuesta?'), 'El precio me interesa, cuánto cuesta?');
+  check('an interested email reply drafts on the email channel', [d({ verdict: 'normal', intent: 'interested' }).kind, d({ verdict: 'normal', intent: 'interested' }).channel], ['reply', 'email']);
+  // The conversation message of an answered thread carries OUR email as its body;
+  // the reply is only in the records (real shape, 2026-12-03).
+  const ours = 'Una pregunta corta. Hola Abel, me gustaría entender si usted sigue estando interesado en adquirir clientes por LinkedIn sin pagar anuncios?';
+  const flipped = { id: 'conv-email', direction: 'inbound', messageType: 'TYPE_EMAIL', source: 'workflow', body: ours, dateAdded: at(40 * MIN), meta: { email: { messageIds: ['r1', 'r2'], subject: 'Sigue interesado?' } } };
+  const single = { id: 'reminder', direction: 'outbound', messageType: 'TYPE_EMAIL', source: 'workflow', body: '<p>Su llamada quedó confirmada</p>', dateAdded: at(5 * DAY), meta: { email: { messageIds: ['r9'] } } };
+  const records = new Map([
+    ['r1', { id: 'r1', direction: 'outbound', source: 'workflow', userId: 'SETTER1', dateAdded: at(7 * H), body: `<html><body><div style="display:none;max-height:0">Una pregunta corta.</div><p>${ours}</p></body></html>` }],
+    ['r2', { id: 'r2', direction: 'inbound', dateAdded: at(40 * MIN), body: html }],
+  ]);
+  check('only answered threads need records', pg.emailThreadIds([single, flipped]), ['r1', 'r2']);
+  const expanded = pg.expandEmailThreads([single, flipped], records);
+  check('the answered thread becomes our email then the reply', expanded.map((m) => [m.id, m.direction, m.source]), [['reminder', 'outbound', 'workflow'], ['r1', 'outbound', 'workflow'], ['r2', 'inbound', '']]);
+  check('the reply record holds the lead words, quote cut', expanded[2].body, 'Buen dia\nSi estoy interesado. A cambio de que?');
+  check('our record loses the hidden preheader', expanded[1].body, ours);
+  check('a missing record means do not guess', pg.expandEmailThreads([flipped], new Map([['r1', records.get('r1')]])), null);
+  const tsx = pg.threadState(pg.cleanEmailBodies(expanded), { isAutomatedBody: () => false });
+  const anx = hr.analyzeThread(pg.cleanEmailBodies(expanded), { isAutomatedBody: () => false, leadChannels: pg.GUARDIAN_LEAD_CHANNELS });
+  check('expanded thread: lead spoke last, the quote is the reply', [tsx.leadSpokeLast, anx.quote], [true, 'Buen dia\nSi estoy interesado. A cambio de que?']);
+  check('the reply is not read as a call request', pg.decideAction({ analysis: anx, verdict: 'hot', intent: 'interested', signals: {}, thread: tsx, contact: { email: 'x@example.test' }, stageId: S.STRIKE_1, now: NOW }).reason, 'hot');
+  check('without the email channel it stays unanalyzed (the old skip)', pg.decideAction({ analysis: hr.analyzeThread(thread, {}), thread: ts, contact: {}, stageId: S.STRIKE_1, now: NOW }).reason, 'lead_waiting_unanalyzed');
 }
 
 if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
