@@ -20331,6 +20331,10 @@ async function runClientAttentionAlerts() {
 // When a problem ends, the dash lists it under feed.cleared and Max marks his
 // own alert for it: the alert is edited to read "Cleared by itself" (original
 // line struck through, the "React" line gone) and gets one thread reply.
+// One problem can have several alerts (a new one each week it stays open).
+// They are one bundle (Ron, 2026-12-03): every alert is edited so none looks
+// open, and only the newest gets the reply, which says how many earlier
+// alerts were marked with it.
 // Nothing is posted at the channel top level and nobody is mentioned. Max
 // never tells the dash an item was handled: cleared lives in the dash's own
 // record. No bot ✅ either, because handleClientAttentionReaction reads a bot
@@ -20338,9 +20342,11 @@ async function runClientAttentionAlerts() {
 // Which alerts match is decided in lib/clientAttention.js (planCleared). A
 // mark is remembered under its own key (attention-cleared:<alert key>) and
 // only after Slack accepted it, so a failed edit or reply is tried again on
-// the next run. At most 10 marks per run. Only alerts posted live are marked
-// (keys 'attention:'), never the dry-run DMs. Dry run (the default): one DM
-// to Ron listing what would be marked, with its own keys.
+// the next run: each alert keeps its own mark, so a retry never repeats what
+// already landed. At most 10 bundles (a client and signal) per run, each done
+// whole. Only alerts posted live are marked (keys 'attention:'), never the
+// dry-run DMs. Dry run (the default): one DM to Ron with one line per bundle,
+// with its own keys.
 const CLIENT_ATTENTION_CLEARED_PAGE = 1000;
 // Slack refuses the edit for good (the workspace edit window, or the message
 // is not Max's to edit): the thread reply still goes, the mark is saved.
@@ -20436,19 +20442,30 @@ async function runClientAttentionCleared(feed) {
     logActivity({ event_type: 'alert', event_source: 'cron', action: 'clientAttention:cleared', status: 'error', error_message: `${what}: ${err.message}` });
   };
 
+  const label = (entry) => `${String(entry.clientName).trim()} · ${entry.code}`;
+
   if (dry) {
     const previews = [];
     const listed = [];
-    for (const mark of plan.send) {
-      const reply = clientAttention.formatClearedReply(mark.entry);
-      const verdict = clientAttention.validateCleared(reply);
-      if (!verdict.ok) { fail(mark.entry.clientName, new Error(verdict.problems.join('; '))); continue; }
+    for (const bundle of plan.bundles) {
+      const target = bundle.marks.find((m) => m.reply);
+      const edits = bundle.marks.filter((m) => m.edit).length;
+      const reply = target
+        ? clientAttention.formatClearedReply(bundle.entry, { earlier: bundle.earlierPlanned })
+        : `${label(bundle.entry)}: ${edits === 1 ? '1 earlier alert' : `${edits} earlier alerts`} would be edited, with no new reply (the newest alert is already marked).`;
+      if (target) {
+        const verdict = clientAttention.validateCleared(reply);
+        if (!verdict.ok) { fail(label(bundle.entry), new Error(verdict.problems.join('; '))); continue; }
+      }
       try {
-        const edit = mark.fleet ? {} : await clientAttentionClearedEdit(mark.channel, mark.ts, mark.entry.clearedAt);
-        const link = edit.skip ? null : await slack.client.chat.getPermalink({ channel: mark.channel, message_ts: mark.ts }).then((r) => r.permalink).catch(() => null);
-        previews.push({ reply, edit: edit.text || null, link, note: edit.note || (edit.already ? 'the alert already reads as cleared' : null) });
-        listed.push({ key: mark.clearedKey, value: clientAttention.clearedRecord(mark, { edited: false, note: 'dry run' }) });
-      } catch (err) { fail(mark.entry.clientName, err); }
+        // The newest alert is read back, so the DM shows how it would read
+        // and links to it. A bundle with no reply links its newest edit.
+        const shown = target || bundle.marks[bundle.marks.length - 1];
+        const edit = shown.edit ? await clientAttentionClearedEdit(shown.channel, shown.ts, bundle.entry.clearedAt) : {};
+        const link = edit.skip ? null : await slack.client.chat.getPermalink({ channel: shown.channel, message_ts: shown.ts }).then((r) => r.permalink).catch(() => null);
+        previews.push({ reply, alerts: Math.max(edits, 1), edit: edit.text || null, link, note: edit.note || (edit.already ? 'the alert already reads as cleared' : null) });
+        for (const mark of bundle.marks) listed.push({ key: mark.clearedKey, value: clientAttention.clearedRecord(mark, { edited: false, note: 'dry run' }) });
+      } catch (err) { fail(label(bundle.entry), err); }
     }
     const done = new Set([...marked, ...listed.map((l) => l.key)]);
     const parents = plan.parents.filter((p) => p.memberClearedKeys.every((k) => done.has(k)));
@@ -20460,30 +20477,54 @@ async function runClientAttentionCleared(feed) {
     for (const l of listed) await saveClientAttentionCleared(l.key, l.value).catch((err) => fail('saving a dry-run mark', err));
     for (const p of parents) await saveClientAttentionCleared(p.clearedKey, clientAttention.clearedRecord(p, { edited: false, note: 'dry run, fleet alert' })).catch((err) => fail('saving a dry-run mark', err));
     logActivity({ event_type: 'report', event_source: 'cron', action: 'runClientAttentionCleared', status: failures.length ? 'error' : 'ok',
-      output: { live, listed: listed.length, fleetAlerts: parents.length, overflow: plan.overflow, held: plan.held, failures: failures.length } });
+      output: { live, bundles: previews.length, listed: listed.length, fleetAlerts: parents.length, overflow: plan.overflow, held: plan.held, failures: failures.length } });
     return;
   }
 
   let done = 0;
-  for (const mark of plan.send) {
-    const reply = clientAttention.formatClearedReply(mark.entry);
-    const verdict = clientAttention.validateCleared(reply);
-    if (!verdict.ok) { fail(mark.entry.clientName, new Error(verdict.problems.join('; '))); continue; }
-    try {
-      // A fleet member only gets the reply; the fleet alert is edited below,
-      // once every client in it has cleared.
-      let outcome = { edited: false };
-      let skip = false;
-      if (!mark.fleet) {
-        const edit = await clientAttentionClearedEdit(mark.channel, mark.ts, mark.entry.clearedAt);
-        skip = edit.skip === true;
-        outcome = await clientAttentionSendClearedEdit(mark.channel, mark.ts, edit);
-      }
-      if (!skip) await slack.client.chat.postMessage({ channel: mark.channel, thread_ts: mark.ts, text: reply, unfurl_links: false });
-      await saveClientAttentionCleared(mark.clearedKey, clientAttention.clearedRecord(mark, outcome));
-      marked.add(mark.clearedKey);
-      done += 1;
-    } catch (err) { fail(mark.entry.clientName, err); }
+  let replies = 0;
+  for (const bundle of plan.bundles) {
+    // Older alerts first, the newest last: its reply counts the earlier
+    // alerts whose edit really landed, on this run or an earlier one.
+    let earlier = bundle.earlierDone;
+    let replyDone = bundle.replyDone;
+    for (const mark of bundle.marks) {
+      try {
+        if (!mark.edit && !mark.reply) {
+          // A fleet message that is not the one carrying the reply: only its
+          // mark is saved, and only once the reply has landed.
+          if (!replyDone) continue;
+          await saveClientAttentionCleared(mark.clearedKey, clientAttention.clearedRecord(mark, { edited: false, note: 'fleet message, reply is on the newest alert' }));
+          marked.add(mark.clearedKey);
+          done += 1;
+          continue;
+        }
+        let reply = null;
+        if (mark.reply) {
+          reply = clientAttention.formatClearedReply(mark.entry, { earlier });
+          const verdict = clientAttention.validateCleared(reply);
+          if (!verdict.ok) throw new Error(verdict.problems.join('; '));
+        }
+        let outcome = { edited: false };
+        let skip = false;
+        if (mark.edit) {
+          const edit = await clientAttentionClearedEdit(mark.channel, mark.ts, mark.entry.clearedAt);
+          skip = edit.skip === true;
+          outcome = await clientAttentionSendClearedEdit(mark.channel, mark.ts, edit);
+        }
+        if (reply && !skip) {
+          await slack.client.chat.postMessage({ channel: mark.channel, thread_ts: mark.ts, text: reply, unfurl_links: false });
+          replies += 1;
+        }
+        // Saved only now: if the reply failed, the newest alert stays
+        // unmarked and is tried again; the older ones keep their marks.
+        await saveClientAttentionCleared(mark.clearedKey, clientAttention.clearedRecord(mark, outcome));
+        marked.add(mark.clearedKey);
+        done += 1;
+        if (mark.reply) replyDone = true;
+        else if (outcome.edited) earlier += 1;
+      } catch (err) { fail(label(mark.entry), err); }
+    }
   }
 
   let fleetAlerts = 0;
@@ -20498,7 +20539,7 @@ async function runClientAttentionCleared(feed) {
   }
 
   logActivity({ event_type: 'report', event_source: 'cron', action: 'runClientAttentionCleared', status: failures.length ? 'error' : 'ok',
-    output: { live, marked: done, fleetAlerts, overflow: plan.overflow, held: plan.held, failures: failures.length } });
+    output: { live, bundles: plan.bundles.length, marked: done, replies, fleetAlerts, overflow: plan.overflow, held: plan.held, failures: failures.length } });
 }
 cron.schedule('*/30 7-19 * * 1-5', wrapCronJob('runClientAttentionAlerts', async () => { await runClientAttentionAlerts(); }), { timezone: 'America/Costa_Rica' });
 console.log('Registered static cron: client attention uptime alerts (*/30 7-19 * * 1-5 CR)');

@@ -259,7 +259,7 @@ const RECORDS = [
 const keysOf = (plan) => plan.send.map((m) => m.key);
 
 check('11a the cleared feed still passes the feed checks (unknown field ignored)', ca.checkFeed(FEED_CLEARED, NOW_C).ok, true);
-check('11b a feed without `cleared` has nothing to mark', [ca.clearedEntries(FEED).length, ca.planCleared(FEED, RECORDS, new Set())], [0, { send: [], parents: [], overflow: 0, held: 0, check: [] }]);
+check('11b a feed without `cleared` has nothing to mark', [ca.clearedEntries(FEED).length, ca.planCleared(FEED, RECORDS, new Set())], [0, { bundles: [], send: [], parents: [], overflow: 0, held: 0, check: [] }]);
 const junk = { ...clone(FEED_CLEARED), cleared: [null, 'x', { clientId: 'c1', clientName: 'A', code: 'campaign_stalled', openedAt: 'never', clearedAt: '2026-12-01T10:00:00Z' }, { clientId: 'c1', clientName: 'A', code: 'campaign_stalled', openedAt: '2026-12-01T10:00:00Z' }, { clientId: 'c1', clientName: 'A\nB', code: 'campaign_stalled', openedAt: '2026-11-30T10:00:00Z', clearedAt: '2026-12-01T10:00:00Z' }, { clientId: 'c1', clientName: 'A', code: 'campaign_stalled', openedAt: '2026-12-01T10:00:00Z', clearedAt: '2026-11-30T10:00:00Z' }] };
 check('11c incomplete or impossible cleared entries are dropped', ca.clearedEntries(junk).length, 0);
 check('11d a `cleared` that is not a list reads as empty', ca.clearedEntries({ ...FEED_CLEARED, cleared: 'yes' }).length, 0);
@@ -359,7 +359,72 @@ check('13c no bot reaction (a bot ✅ would read as handled)', /reactions\.(add|
 check('13d nothing is written to the dash and nobody is mentioned', [/client-attention\/actions/.test(clearedSrc), /fetch\(/.test(clearedSrc), /fulfillmentMention|subteam/.test(clearedSrc), /reply_broadcast/.test(clearedSrc)], [false, false, false, false]);
 check('13e the only posts are thread replies and the dry-run DM to Ron', (clearedSrc.match(/chat\.postMessage\(\{[^}]*/g) || []).map((c) => (/thread_ts/.test(c) ? 'thread' : /channel: RON_SLACK_ID/.test(c) ? 'ron' : 'other')).sort(), ['ron', 'thread']);
 check('13f live only when CLIENT_ATTENTION_CLEARED_MODE=live, and the Clarity brief tracks the flag', [/process\.env\.CLIENT_ATTENTION_CLEARED_MODE \|\| ''\) === 'live'/.test(SRC), /\{ env: 'CLIENT_ATTENTION_CLEARED_MODE', liveWhen: \(v\) => v === 'live' \}/.test(SRC)], [true, true]);
-check('13g a mark is saved only after Slack took the reply', clearedSrc.indexOf('thread_ts: mark.ts') < clearedSrc.indexOf('saveClientAttentionCleared(mark.clearedKey') && clearedSrc.indexOf('thread_ts: mark.ts') > -1, true);
+check('13g a mark is saved only after Slack took the reply', clearedSrc.indexOf('thread_ts: mark.ts') < clearedSrc.lastIndexOf('saveClientAttentionCleared(mark.clearedKey') && clearedSrc.indexOf('thread_ts: mark.ts') > -1, true);
+
+// ── 15. Bundles (Ron, 2026-12-03): one cleared client and signal with
+// several alerts. Every alert is edited; only the newest gets the reply.
+const UBU = { clientId: 'c-ubuntu', clientName: 'Ubuntu Tech', code: 'campaign_stalled', openedAt: '2026-11-18T15:12:00.000Z', clearedAt: '2026-12-04T15:12:00.000Z', seeded: false };
+const UBU_POSTS = ['2026-11-18T16:00:00.000Z', '2026-11-23T16:00:00.000Z', '2026-11-26T16:00:00.000Z', '2026-11-30T16:00:00.000Z', '2026-12-03T16:00:00.000Z'];
+const UBU_RECORDS = UBU_POSTS.map((at, k) => rec(`attention:c-ubuntu:campaign_stalled:w${k + 1}`, at));
+const UBU_KEYS = UBU_RECORDS.map((r) => r.key);
+const UBU_NEWEST = UBU_RECORDS[4];
+const UBU_FEED = { ...clone(FEED_CLEARED), items: [], cleared: [UBU] };
+const shuffled = [UBU_RECORDS[3], UBU_RECORDS[0], UBU_RECORDS[4], UBU_RECORDS[2], UBU_RECORDS[1]];
+const planU = ca.planCleared(UBU_FEED, shuffled, new Set());
+check('15a five alerts for one client and signal are one bundle, oldest first, newest last', [planU.bundles.length, planU.bundles[0].marks.map((m) => m.key)], [1, UBU_KEYS]);
+check('15b every alert is edited and only the newest gets the reply', [planU.send.map((m) => m.edit), planU.send.map((m) => m.reply)], [[true, true, true, true, true], [false, false, false, false, true]]);
+check('15c the bundle knows how many earlier alerts go with the reply', [planU.bundles[0].earlierPlanned, planU.bundles[0].earlierDone, planU.bundles[0].replyDone], [4, 0, false]);
+const REPLY_5 = '✅ Cleared by itself: Ubuntu Tech · Campaign stalled. Open since Nov 18, cleared Dec 4. 4 earlier alerts for this were also marked. Nothing to do.';
+check('15d the reply names the earlier alerts', ca.formatClearedReply(UBU, { earlier: 4 }), REPLY_5);
+check('15e one earlier alert reads in the singular', ca.formatClearedReply(UBU, { earlier: 1 }), '✅ Cleared by itself: Ubuntu Tech · Campaign stalled. Open since Nov 18, cleared Dec 4. 1 earlier alert for this was also marked. Nothing to do.');
+check('15f a single alert keeps the old wording exactly', [ca.formatClearedReply(UBU), ca.formatClearedReply(UBU, { earlier: 0 }), ca.formatClearedReply(usEntry, { earlier: 0 }) === replyC], ['✅ Cleared by itself: Ubuntu Tech · Campaign stalled. Open since Nov 18, cleared Dec 4. Nothing to do.', '✅ Cleared by itself: Ubuntu Tech · Campaign stalled. Open since Nov 18, cleared Dec 4. Nothing to do.', true]);
+check('15g bundle replies pass their criteria', [0, 1, 2, 4, 12].map((n) => ca.validateCleared(ca.formatClearedReply(UBU, { earlier: n })).ok), [true, true, true, true, true]);
+check('15h broken bundle wording fails', [
+  REPLY_5.replace('4 earlier alerts', '0 earlier alerts'),
+  REPLY_5.replace('4 earlier alerts for this were', '1 earlier alerts for this were'),
+  REPLY_5.replace('4 earlier alerts', 'NaN earlier alerts'),
+  REPLY_5.replace(' Nothing to do.', ''),
+  `${REPLY_5} ${MENTION}`,
+].map((t) => ca.validateCleared(t).ok), [false, false, false, false, false]);
+check('15i no em dash, en dash or spaced hyphen in the bundle reply', /\u2014|\u2013| - /.test(REPLY_5 + ca.formatClearedReply(UBU, { earlier: 1 })), false);
+const olderMarked = new Set(UBU_KEYS.slice(0, 4).map((k) => ca.clearedKey(k)));
+const planRetry = ca.planCleared(UBU_FEED, UBU_RECORDS, olderMarked);
+check('15j older alerts marked, newest not (its reply failed): only the newest is left, and it still counts the four', [planRetry.send.map((m) => [m.key, m.edit, m.reply]), planRetry.bundles[0].earlierDone], [[[UBU_NEWEST.key, true, true]], 4]);
+const planLate = ca.planCleared(UBU_FEED, UBU_RECORDS, new Set([ca.clearedKey(UBU_NEWEST.key), ca.clearedKey(UBU_KEYS[0])]));
+check('15k newest already marked: the older ones are edited and nobody gets a second reply', [planLate.send.map((m) => m.key), planLate.send.some((m) => m.reply), planLate.bundles[0].replyDone], [UBU_KEYS.slice(1, 4), false, true]);
+
+// The cap counts bundles and never splits one.
+const capFeed = { ...clone(FEED_CLEARED), items: [], cleared: [] };
+const capRecords = [];
+for (let k = 0; k < 12; k++) {
+  capFeed.cleared.push({ clientId: `c-b-${k}`, clientName: `B ${k}`, code: 'campaign_stalled', openedAt: '2026-11-10T15:00:00.000Z', clearedAt: `2026-11-30T${String(k).padStart(2, '0')}:00:00.000Z`, seeded: false });
+  for (let w = 0; w < 3; w++) capRecords.push(rec(`attention:c-b-${k}:campaign_stalled:w${w}`, `2026-11-${11 + w * 7}T16:${String(k).padStart(2, '0')}:00.000Z`));
+}
+const planCap = ca.planCleared(capFeed, capRecords, new Set());
+const repliesPerBundle = planCap.bundles.map((b) => b.marks.filter((m) => m.reply).length);
+check('15l the cap is 10 bundles, each whole: 30 alerts go, 6 wait', [planCap.bundles.length, planCap.send.length, planCap.overflow, planCap.bundles.every((b) => b.marks.length === 3)], [10, 30, 6, true]);
+check('15m one reply per client and signal under the cap, never two', [repliesPerBundle.every((n) => n === 1), new Set(planCap.send.filter((m) => m.reply).map((m) => `${m.entry.clientId}:${m.entry.code}`)).size], [true, 10]);
+check('15n a bundle bigger than the cap still goes whole', ca.planCleared(UBU_FEED, UBU_RECORDS, new Set(), { max: 1 }).send.length, 5);
+const afterCap = ca.planCleared(capFeed, capRecords, new Set(planCap.send.map((m) => m.clearedKey)));
+check('15o the next run takes the bundles that waited, with their own single reply', [afterCap.bundles.map((b) => b.entry.clientId), afterCap.send.filter((m) => m.reply).length], [['c-b-10', 'c-b-11'], 2]);
+
+// A fleet message and plain alerts on the same entry: the one reply goes on
+// the newest plain alert; the fleet message only gets its mark saved.
+const ACTION_FLEET = 'attention:c-action:campaign_stalled:aa0000000001';
+const mixedLate = [...RECORDS, rec('attention:c-action:campaign_stalled:p1', '2026-11-28T10:00:00.000Z')];
+const mixedEarly = [...RECORDS, rec('attention:c-action:campaign_stalled:p0', '2026-11-27T15:30:00.000Z')];
+const actionMarks = (rows) => ca.planCleared({ ...clone(FEED_CLEARED), items: [] }, rows, new Set()).bundles.find((b) => b.entry.clientId === 'c-action').marks.map((m) => [m.key, m.fleet, m.edit, m.reply]);
+check('15p fleet message plus a newer plain alert: the reply is on the plain alert', actionMarks(mixedLate), [['attention:c-action:campaign_stalled:p1', false, true, true], [ACTION_FLEET, true, false, false]]);
+check('15q fleet message plus an older plain alert: the reply is still on the plain alert', actionMarks(mixedEarly), [['attention:c-action:campaign_stalled:p0', false, true, true], [ACTION_FLEET, true, false, false]]);
+check('15r only a fleet message: the reply stays on it, with no edit', actionMarks(RECORDS), [[ACTION_FLEET, true, false, true]]);
+const dryBundle = ca.formatClearedDryRun([{ reply: REPLY_5, alerts: 5, edit: edited, link: 'https://example.slack.com/archives/C1/p5' }, { reply: replyC, alerts: 1, link: 'https://example.slack.com/archives/C1/p1' }], { channel: '#ng-marktech-internal', overflow: 3 });
+console.log('\n----- bundle dry run preview -----\n' + dryBundle + '\n----------------------------------\n');
+check('15s dry-run DM: one line per bundle, the alert count and the link to the newest', [dryBundle.split('\n')[0], dryBundle.split('\n').filter((l) => l.startsWith('• ')), dryBundle.split('\n').pop()], [
+  '[DRY RUN] Client attention: 6 alerts in #ng-marktech-internal would be marked as cleared. Nothing was edited or posted there.',
+  [`• ${REPLY_5} Edits 5 alerts. <https://example.slack.com/archives/C1/p5|See the newest alert>`, `• ${replyC} <https://example.slack.com/archives/C1/p1|See the newest alert>`],
+  '3 more alerts wait for the next run (at most 10 clients per run).',
+]);
+check('15t no banned tokens or dashes in the bundle dry run', [/undefined|null|NaN|\[object Object\]|<!subteam|\u2014|\u2013/.test(dryBundle), / - /.test(ca.formatClearedDryRun([{ reply: REPLY_5, alerts: 5, link: 'https://example.slack.com/p5' }], { channel: '#c', fleetAlerts: 1, overflow: 3 }))], [false, false]);
 
 // ── 14. The marking code itself, run against stubs (no Slack, no database).
 // The block is cut out of index.js and given fake Slack and agent_knowledge.
@@ -375,7 +440,7 @@ function harness({ live = true, disabled = false, rows = RECORDS, updateError = 
   const slack = { client: {
     conversations: { history: async ({ latest }) => { calls.history += 1; return { messages: messages.has(latest) ? [messages.get(latest)] : [] }; } },
     chat: {
-      update: async (args) => { if (state.updateError) throw state.updateError; calls.update.push(args); messages.get(args.ts).text = args.text; return { ok: true }; },
+      update: async (args) => { if (state.updateError) throw state.updateError; if (state.failUpdateTs === args.ts) throw new Error('edit failed'); calls.update.push(args); messages.get(args.ts).text = args.text; return { ok: true }; },
       postMessage: async (args) => { if (state.failPost && state.failPost.test(args.text)) throw new Error('reply failed'); calls.post.push(args); return { ok: true, channel: args.channel, ts: '1.1' }; },
       getPermalink: async ({ message_ts }) => ({ permalink: `https://example.slack.com/p${message_ts}` }),
     },
@@ -462,6 +527,60 @@ const quiet = (fn) => async (...args) => { const e = console.error; console.erro
   h.messages.delete('9.9');
   await h.run(one);
   check('14p an alert that was deleted is not replied to, and is not tried again', [h.calls.update.length, h.calls.post.length, /no longer exists/.test(h.store.get(ca.clearedKey(K_PAL)))], [0, 0, true]);
+
+  // Bundles, run for real against the stubs.
+  const threadPosts = (h, ts) => h.calls.post.filter((p) => p.thread_ts === ts);
+  const u = harness({ rows: UBU_RECORDS });
+  await u.run(UBU_FEED);
+  check('16a five alerts: five edits, one per alert', [u.calls.update.length, new Set(u.calls.update.map((c) => c.ts)).size, u.calls.update.every((c) => ca.validateCleared(c.text, { kind: 'edit' }).ok)], [5, 5, true]);
+  check('16b and one reply, on the newest, naming the four earlier alerts', u.calls.post.map((p) => [p.thread_ts, p.text]), [[UBU_NEWEST.record.ts, REPLY_5]]);
+  check('16c each alert has its own saved mark', clearedKeysIn(u.store), UBU_KEYS.map((k) => ca.clearedKey(k)).sort());
+  await u.run(UBU_FEED);
+  check('16d a second run edits and replies nothing more', [u.calls.update.length, u.calls.post.length], [5, 1]);
+
+  const v = harness({ rows: UBU_RECORDS });
+  v.state.failPost = /Ubuntu/;
+  await quiet(v.run)(UBU_FEED);
+  check('16e the reply fails: the newest stays unrecorded, the four older ones are recorded', [v.calls.update.length, v.calls.post.length, clearedKeysIn(v.store)], [5, 0, UBU_KEYS.slice(0, 4).map((k) => ca.clearedKey(k)).sort()]);
+  v.state.failPost = null;
+  await v.run(UBU_FEED);
+  check('16f next run: only the reply is left, it still names the four, and nothing is edited twice', [v.calls.update.length, v.calls.post.map((p) => [p.thread_ts, p.text]), clearedKeysIn(v.store).length], [5, [[UBU_NEWEST.record.ts, REPLY_5]], 5]);
+
+  const w = harness({ rows: UBU_RECORDS });
+  w.state.failUpdateTs = UBU_RECORDS[1].record.ts;
+  await quiet(w.run)(UBU_FEED);
+  check('16g one older edit fails: the reply counts only the edits that landed', [w.calls.update.length, w.calls.post.map((p) => p.text), w.store.has(ca.clearedKey(UBU_KEYS[1]))], [4, [REPLY_5.replace('4 earlier alerts', '3 earlier alerts')], false]);
+  w.state.failUpdateTs = null;
+  await w.run(UBU_FEED);
+  check('16h that alert is edited on the next run with no second reply', [w.calls.update.length, w.calls.post.length, clearedKeysIn(w.store).length], [5, 1, 5]);
+
+  const x = harness({ rows: capRecords });
+  await x.run(capFeed);
+  const perThread = (h) => h.calls.post.reduce((m, p) => m.set(p.thread_ts, (m.get(p.thread_ts) || 0) + 1), new Map());
+  check('16i twelve bundles of three: the first run does ten whole bundles', [x.calls.update.length, x.calls.post.length, clearedKeysIn(x.store).length], [30, 10, 30]);
+  await x.run(capFeed);
+  check('16j the second run does the last two; no client and signal ever got two replies', [x.calls.update.length, x.calls.post.length, [...perThread(x).values()].every((n) => n === 1), new Set(x.calls.post.map((p) => p.text.split('.')[0])).size], [36, 12, true, 12]);
+
+  const y = harness({ live: false, rows: UBU_RECORDS });
+  await y.run(UBU_FEED);
+  const yDm = y.calls.post[0].text.split('\n');
+  check('16k dry run: one DM, one line for the bundle with its count and the newest alert, nothing edited', [y.calls.update.length, y.calls.post.length, y.calls.post[0].channel, yDm[0], yDm.filter((l) => l.startsWith('• '))], [0, 1, 'URON',
+    '[DRY RUN] Client attention: 5 alerts in #ng-marktech-internal would be marked as cleared. Nothing was edited or posted there.',
+    [`• ${REPLY_5} Edits 5 alerts. <https://example.slack.com/p${UBU_NEWEST.record.ts}|See the newest alert>`]]);
+  check('16l dry run: a dry key per alert, so the bundle is not listed twice and live still marks all five', [clearedKeysIn(y.store, 'attention-cleared-dry:').length, clearedKeysIn(y.store).length], [5, 0]);
+  await y.run(UBU_FEED);
+  check('16m dry run: no second DM', y.calls.post.length, 1);
+
+  const z = harness({ rows: mixedLate });
+  const actionOnly = { ...clone(FEED_CLEARED), items: [], cleared: [FEED_CLEARED.cleared[3]] };
+  await z.run(actionOnly);
+  const plainTs = mixedLate[mixedLate.length - 1].record.ts;
+  check('16n fleet message plus plain alert: one reply, on the plain alert, none on the fleet message', [threadPosts(z, plainTs).length, threadPosts(z, '1764259200.000100').length, z.calls.update.map((c) => c.ts)], [1, 0, [plainTs]]);
+  check('16o and the fleet member still gets its mark, so the fleet alert can close later', [z.store.has(ca.clearedKey(ACTION_FLEET)), z.store.has(ca.clearedKey('attention:c-action:campaign_stalled:p1'))], [true, true]);
+  const z2 = harness({ rows: mixedLate });
+  z2.state.failPost = /Action Coach/;
+  await quiet(z2.run)(actionOnly);
+  check('16p if that reply fails, the fleet member is not marked either', [z2.store.has(ca.clearedKey(ACTION_FLEET)), z2.store.has(ca.clearedKey('attention:c-action:campaign_stalled:p1'))], [false, false]);
 
   if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
   console.log('\nall checks passed');
