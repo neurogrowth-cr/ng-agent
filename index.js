@@ -22512,7 +22512,9 @@ async function seqHandleReply({ convo, contact, tags, reply, email, msgs, prior,
     closerEmail: sequenceReplies.customFieldValue(contact, SEQ_CLOSER_EMAIL_FIELD),
     closerName: sequenceReplies.customFieldValue(contact, SEQ_CLOSER_NAME_FIELD),
     ownerSlackByGhlId: SEQ_OWNER_SLACK, closerSlackByEmail: SEQ_CLOSER_EMAIL_SLACK, closerSlackByName: SEQ_CLOSER_NAME_SLACK,
-    fallbackSlackId: RON_SLACK_ID,
+    // No owner and no closer: the setter takes it (2026-12-03, Ron). Before, Ron
+    // alone was mentioned and two interested backlog replies waited for days.
+    fallbackSlackId: GUARDIAN_SETTER_SLACK_ID,
   });
   const contactName = convo.contactName || convo.fullName
     || [contact && contact.firstName, contact && contact.lastName].filter(Boolean).join(' ') || 'Sin nombre';
@@ -23506,6 +23508,27 @@ async function guardianMessages(convo) {
   return messages;
 }
 
+// An email thread comes back as ONE message whose body is our own email, even
+// after the lead answered; the lead's words are only in the email records
+// (2026-12-03). Reads every record of the thread; a record that cannot be read
+// throws, so the conversation fails this run and is read again on the next one
+// instead of being classified on our own text.
+const GUARDIAN_MAX_EMAIL_RECORDS = 30;
+async function guardianExpandEmail(messages) {
+  const ids = guardian.emailThreadIds(messages);
+  if (!ids.length) return guardian.cleanEmailBodies(messages);
+  if (ids.length > GUARDIAN_MAX_EMAIL_RECORDS) throw new Error(`email thread has ${ids.length} records`);
+  const records = new Map();
+  for (const id of ids) {
+    const d = await ghlFetchJson(`https://services.leadconnectorhq.com/conversations/messages/email/${id}`);
+    const r = d && (d.emailMessage || d);
+    if (r && r.direction) records.set(id, r);
+  }
+  const out = guardian.expandEmailThreads(messages, records);
+  if (!out) throw new Error('email thread records missing');
+  return guardian.cleanEmailBodies(out);
+}
+
 // Fail-closed counter (spec 5): 3 failed runs in a row post CHECK BROKEN.
 async function guardianFailureState(failed) {
   const key = `${GUARDIAN_KEY}:failures`;
@@ -23706,10 +23729,16 @@ async function guardianRun(now, mode, stats, correlationId) {
       if (openConvos.has(c.id)) { skip('card_waiting'); return; }
       // Only silent cards are rationed: a lead who wrote to us is never capped.
       if (!convo && cardsToday >= GUARDIAN_MAX_CARDS_PER_DAY) { stats.dayCapHit = true; skip('day_cap'); return; }
-      const messages = await guardianMessages(c);
+      // Email threads expanded into their records, each reduced to the words that
+      // email added (no HTML, no quoted original).
+      const messages = await guardianExpandEmail(await guardianMessages(c));
       stats.leadsRead++;
       const thread = guardian.threadState(messages, { isAutomatedBody: strikeIsAutomatedBody });
-      const analysis = thread.leadSpokeLast ? hotReplies.analyzeThread(messages, { isAutomatedBody: strikeIsAutomatedBody }) : null;
+      // Email replies count as the lead writing (2026-12-03: they were skipped as
+      // lead_waiting_unanalyzed and no card was made).
+      const analysis = thread.leadSpokeLast
+        ? hotReplies.analyzeThread(messages, { isAutomatedBody: strikeIsAutomatedBody, leadChannels: guardian.GUARDIAN_LEAD_CHANNELS })
+        : null;
       let cls = null;
       if (analysis) {
         if (now - analysis.newestAt < guardian.CONFIG.settleMs) { skip('settling'); return; }

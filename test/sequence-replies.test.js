@@ -355,6 +355,9 @@ check('5h last message outbound skipped', scr(convo({ lastMessageDirection: 'out
   // ── 10. Wiring in index.js (text checks, the monolith is never required) ──
   const SRC = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
   check('10a declared in STATIC_CRON_SCHEDULES every 10 min', /runSequenceReplyAlerts:\s*'\*\/10 \* \* \* \*'/.test(SRC), true);
+  // 2026-12-03: an unowned reply mentions the setter, not Ron.
+  check('10i the fallback mention is the setter', /resolveMentions\(\{[\s\S]{0,700}?fallbackSlackId: GUARDIAN_SETTER_SLACK_ID,/.test(SRC), true);
+  check('10j Ron is no longer the reply fallback', /fallbackSlackId: RON_SLACK_ID/.test(SRC), false);
   check('10b registered with the same schedule', SRC.includes("cron.schedule('*/10 * * * *', wrapCronJob('runSequenceReplyAlerts'"), true);
   check('10c kill switch read from SEQ_REPLY_ALERTS_DISABLED', /process\.env\.SEQ_REPLY_ALERTS_DISABLED === 'true'/.test(SRC), true);
   check('10d ✅ route reads the alert metadata', /metadata\?\.event_type === SEQ_REPLY_EVENT/.test(SRC), true);
