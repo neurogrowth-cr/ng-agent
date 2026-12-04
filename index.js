@@ -24222,8 +24222,10 @@ async function backlogReactFirstEmail(contactId, sinceMs) {
   const convoId = await ghlFindConversationId(contactId);
   if (!convoId) return null;
   for (const m of await ghlGetConversationMessages(convoId)) {
-    if (m.direction !== 'outbound' || m.messageType !== 'TYPE_EMAIL' || String(m.source || '') !== 'workflow') continue;
+    if (!backlogReact.isWorkflowEmailThread(m)) continue;
     const at = Date.parse(m.dateAdded || m.createdAt || 0) || 0;
+    // The thread turned inbound: the lead answered, so Email 1 went out.
+    if (m.direction === 'inbound') { if (at >= sinceMs) return { at, status: 'replied' }; continue; }
     const body = strikeNormalizeText(String(m.body || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' '));
     if (at >= sinceMs - 60 * 1000 && BACKLOG_STRIKE1_MARKERS.some((mk) => body.includes(mk))) return { at, status: m.status || null };
   }
@@ -24315,17 +24317,19 @@ async function runBacklogReactivation(correlationId) {
   // emailWindowDays. Strike 1 must show up a day after the tag; a spam complaint,
   // or bounces over 2% of the emails sent, pause the email track.
   const emailEnabled = backlogReactEmailEnabled();
-  let emailHealth = null, emailPaused = null, emailRemoved = 0;
+  let emailHealth = null, emailPaused = null, emailRemoved = 0, emailFallbackRows = [];
   if (emailEnabled) {
     const { data: eRuns, error: eErr } = await portalSupabase.from('agent_activity')
       .select('output, created_at').eq('event_type', 'backlog_react').eq('action', 'backlog_react_run')
       .gte('created_at', new Date(now - backlogReact.CONFIG.emailWindowDays * 24 * 3600 * 1000).toISOString()).limit(40);
     if (eErr) throw new Error(`backlog email runs read: ${eErr.message}`);
     const emailRows = [];
+    // Leads already passed to WhatsApp left the email track.
+    const movedToWhatsapp = new Set((eRuns || []).flatMap((r) => r.output?.email_to_whatsapp || []));
     for (const r of eRuns || []) {
       if (r.output?.mode !== 'live') continue;
       const at = r.output?.started_at ? Date.parse(r.output.started_at) : Date.parse(r.created_at) - BACKLOG_REACT_RUN_TIMEOUT_MS;
-      for (const id of r.output?.tagged_email || []) emailRows.push({ contactId: id, at, sent: false, dndKind: null });
+      for (const id of r.output?.tagged_email || []) if (!movedToWhatsapp.has(id)) emailRows.push({ contactId: id, at, sent: false, dndKind: null });
     }
     for (const row of emailRows) {
       try { row.sent = !!(await backlogReactFirstEmail(row.contactId, row.at)); } catch (err) { /* read as not sent */ }
@@ -24339,6 +24343,7 @@ async function runBacklogReactivation(correlationId) {
     emailHealth = backlogReact.evaluateEmailHealth(emailRows, now);
     const ePausedRaw = (await hotReadKnowledge([BACKLOG_REACT_EMAIL_PAUSE_KEY])).get(BACKLOG_REACT_EMAIL_PAUSE_KEY);
     emailPaused = ePausedRaw ? (hotParse(ePausedRaw)?.reason || 'pausa manual') : null;
+    if (!emailPaused && emailHealth.level !== 'red') emailFallbackRows = backlogReact.emailFallbackCandidates(emailRows, now);
     if (!emailPaused && emailHealth.level === 'red') {
       emailPaused = emailHealth.reasons.join('; ');
       if (mode === 'live') {
@@ -24385,9 +24390,9 @@ async function runBacklogReactivation(correlationId) {
   // Examined is capped at 4x the limit so a long pause stays cheap.
   const limit = Math.max(0, Number(process.env.BACKLOG_REACT_DAILY || 150));
   const maxExamined = limit * 4;
-  let picked = [], eligible = 0, skips = {};
+  let picked = [], eligible = 0, skips = {}, clientEmails = null;
   if (!paused) {
-    const clientEmails = await loadActiveClientEmails();
+    clientEmails = await loadActiveClientEmails();
     if (!clientEmails) throw new Error('client list unavailable (portal client_dashboards)');
     ({ picked, eligible, skips } = backlogReact.selectBacklog(cards, { now, limit: maxExamined, clientEmails, personalTag: PERSONAL_CONTACT_TAG }));
   }
@@ -24399,6 +24404,37 @@ async function runBacklogReactivation(correlationId) {
   // email_held = never-replied leads skipped while the email track is paused.
   const taggedEmail = [];
   let emailHeld = 0, wouldEmail = 0, wouldWhatsapp = 0;
+  // Email 1 never left (GHL: "Invalid email"): the lead gets the WhatsApp strikes
+  // instead (Ron, 2026-12-03). First out of the email workflow, so it cannot tag
+  // reactivacion-cerrada in the middle of the WhatsApp sequence; if that fails the
+  // lead waits for the next run. These leads use slots of the daily limit.
+  const emailToWhatsapp = [], fallbackSkips = {};
+  for (const row of paused ? [] : emailFallbackRows) {
+    if (emailToWhatsapp.length >= limit) break;
+    let verdict = 'unread';
+    try {
+      const contact = (await ghlFetchJson(`https://services.leadconnectorhq.com/contacts/${row.contactId}`)).contact || null;
+      const convoId = await ghlFindConversationId(row.contactId);
+      const messages = convoId ? await ghlGetFullConversationMessages(convoId) : [];
+      const card = cards.find((o) => o.contactId === row.contactId);
+      verdict = backlogReact.emailFallbackVerdict({ at: row.at, now, messages, contact, card, clientEmails, personalTag: PERSONAL_CONTACT_TAG, isAutomatedBody: strikeIsAutomatedBody });
+    } catch (err) { console.error(`backlog-react: fallback read failed ${row.contactId}:`, err.message); }
+    if (verdict === 'whatsapp' && mode === 'live') {
+      try {
+        const res = await ghlFetch(`https://services.leadconnectorhq.com/contacts/${row.contactId}/workflow/${backlogReact.CONFIG.emailWorkflowId}`, {
+          method: 'DELETE',
+          headers: { 'Authorization': `Bearer ${process.env.GHL_API_KEY}`, 'Version': '2021-07-28' },
+        }, { label: `DELETE /contacts/${row.contactId}/workflow (email fallback)` });
+        if (!res.ok) throw new Error(`email workflow removal → ${res.status}`);
+        await ghlSetContactField(row.contactId, backlogReact.CONFIG.situationFieldId, backlogReact.CONFIG.emailSituation);
+        await ghlAddContactTag(row.contactId, backlogReact.CONFIG.enrolTag);
+        tagged.push(row.contactId);
+      } catch (err) { verdict = 'failed'; tagFailed.push(row.contactId); console.error(`backlog-react: fallback failed ${row.contactId}:`, err.message); }
+    }
+    if (verdict === 'whatsapp') emailToWhatsapp.push(row.contactId);
+    else fallbackSkips[verdict] = (fallbackSkips[verdict] || 0) + 1;
+    await new Promise((r) => setTimeout(r, 150));
+  }
   const walk = await backlogReact.takeUntilCap(picked, async (o) => {
     let situation = null;
     try { situation = await backlogReactSituation(o.contactId, correlationId); }
@@ -24431,14 +24467,15 @@ async function runBacklogReactivation(correlationId) {
     } catch (err) { tagFailed.push(o.contactId); console.error(`backlog-react: enrol failed ${o.contactId}:`, err.message); }
     await new Promise((r) => setTimeout(r, 150));
     return verdict;
-  }, limit, maxExamined);
-  const decided = mode === 'live' ? tagged.length + taggedEmail.length : wouldEmail + wouldWhatsapp;
-  const email = emailEnabled ? { tagged: mode === 'live' ? taggedEmail.length : wouldEmail, health: emailHealth, paused: emailPaused } : null;
+  }, limit - emailToWhatsapp.length, maxExamined);
+  const decided = mode === 'live' ? tagged.length + taggedEmail.length : wouldEmail + wouldWhatsapp + emailToWhatsapp.length;
+  const email = emailEnabled ? { tagged: mode === 'live' ? taggedEmail.length : wouldEmail, health: emailHealth, paused: emailPaused, fallback: emailToWhatsapp.length } : null;
   const line = backlogReact.verdictLine({ mode, picked: decided, eligible, health, paused, situations, closed: mode === 'live' ? closed : struckOut.length, email });
   log('backlog_react_run', paused || health.level === 'red' || tagFailed.length || (emailHealth && emailHealth.level === 'red') ? 'warning' : 'ok',
     { mode, started_at: new Date(now).toISOString(), tagged, tag_failed: tagFailed.length, would_tag: mode === 'dry_run' ? decided : 0, eligible, skips, situations, struck_out: struckOut.length, moved_to_lost: closed, health: { ...health }, paused,
       limit, examined: walk.examined,
-      tagged_email: taggedEmail, email_enabled: emailEnabled, email_health: emailHealth, email_paused: emailPaused, email_held: emailHeld, email_removed: emailRemoved, would_email: wouldEmail, would_whatsapp: wouldWhatsapp });
+      tagged_email: taggedEmail, email_enabled: emailEnabled, email_health: emailHealth, email_paused: emailPaused, email_held: emailHeld, email_removed: emailRemoved, would_email: wouldEmail, would_whatsapp: wouldWhatsapp,
+      email_to_whatsapp: mode === 'live' ? emailToWhatsapp : [], would_email_to_whatsapp: mode === 'live' ? 0 : emailToWhatsapp.length, email_fallback_skips: fallbackSkips });
   await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: mode === 'dry_run' ? `[DRY RUN] ${line}` : line })
     .catch((e) => console.error('backlog-react: DM failed:', e.message));
 }

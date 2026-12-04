@@ -185,6 +185,42 @@ check('all four stages are in scope', [S.INITIAL_CONTACT, S.STRIKE_1, S.STRIKE_2
   check('index: a held lead returns hold, not a slot', /if \(channel === 'hold'\) \{ emailHeld\+\+; return 'hold'; \}/.test(SRC), true);
   check('index: candidates fetched up to 4x the limit', /selectBacklog\(cards, \{ now, limit: maxExamined,/.test(SRC), true);
 }
+// Email 1 never left: the lead goes to WhatsApp (Ron, 2026-12-03).
+{
+  const AT = NOW - 24 * 3600e3;
+  const after = new Date(AT + 3600e3).toISOString(), before = new Date(AT - DAY).toISOString();
+  const contact = { phone: '+50600000000', email: 'bad@example.test', tags: ['reactivacion-email'] };
+  const open = { status: 'open', pipelineStageId: S.STRIKE_1 };
+  const v = (over = {}) => br.emailFallbackVerdict({ at: AT, now: NOW, messages: [], contact, card: open, ...over });
+  const msg = (o) => ({ dateAdded: after, body: 'x', ...o });
+  check('fallback: no Email 1 a day later goes to WhatsApp', v(), 'whatsapp');
+  check('fallback: an email that went out stays', v({ messages: [msg({ messageType: 'TYPE_EMAIL', direction: 'outbound', source: 'workflow' })] }), 'sent');
+  // GHL flips the whole thread to inbound when the lead answers.
+  check('fallback: a lead who answered the email is never messaged', v({ messages: [msg({ messageType: 'TYPE_EMAIL', direction: 'inbound', source: 'workflow' })] }), 'sent');
+  check('fallback: a reply on another channel keeps the lead out', v({ messages: [msg({ messageType: 'TYPE_WHATSAPP', direction: 'inbound' })] }), 'in_conversation');
+  check('fallback: a person writing keeps the lead out', v({ messages: [msg({ messageType: 'TYPE_WHATSAPP', direction: 'outbound', source: 'app' })] }), 'in_conversation');
+  check('fallback: a failed message from a person also counts', v({ messages: [msg({ messageType: 'TYPE_WHATSAPP', direction: 'outbound', source: 'app', status: 'failed' })] }), 'in_conversation');
+  check('fallback: old messages do not count', v({ messages: [msg({ messageType: 'TYPE_WHATSAPP', direction: 'inbound', dateAdded: before })] }), 'whatsapp');
+  check('fallback: an activity row does not count', v({ messages: [msg({ messageType: 'TYPE_ACTIVITY_OPPORTUNITY', direction: 'outbound', source: 'app' })] }), 'whatsapp');
+  check('fallback: a failed read is unknown, not unsent', [v({ messages: null }), v({ contact: null })], ['unread', 'unread']);
+  check('fallback: waits half a day', v({ at: NOW - 3600e3 }), 'too_soon');
+  check('fallback: already on WhatsApp or closed', [v({ contact: { ...contact, tags: ['reactivacion-email', 'reactivacion-backlog'] } }), v({ contact: { ...contact, tags: ['reactivacion-email', 'reactivacion-cerrada'] } })], ['already', 'already']);
+  check('fallback: tags that block', [v({ contact: { ...contact, tags: ['reactivacion-email', 'personal'] } }), v({ contact: { ...contact, tags: ['reactivacion-email', 'won-deal'] } }), v({ contact: { ...contact, tags: [] } })], ['blocked_tag', 'blocked_tag', 'not_in_track']);
+  check('fallback: no phone, client, DND', [v({ contact: { ...contact, phone: '' } }), v({ clientEmails: new Set(['bad@example.test']) }), v({ contact: { ...contact, dnd: true } }), v({ contact: { ...contact, dndSettings: { WhatsApp: { status: 'active' } } } })], ['no_phone', 'client', 'dnd', 'dnd']);
+  check('fallback: needs an open card in a campaign stage', [v({ card: null }), v({ card: { ...open, status: 'lost' } }), v({ card: { ...open, pipelineStageId: 'other' } })], ['no_open_card', 'no_open_card', 'no_open_card']);
+  const run = (at, n, miss) => Array.from({ length: n }, (_, i) => ({ contactId: `${at}-${i}`, at, sent: i >= miss }));
+  check('fallback candidates: only the missing ones', br.emailFallbackCandidates(run(AT, 145, 13), NOW).length, 13);
+  check('fallback candidates: a broken day falls back nobody', br.emailFallbackCandidates(run(AT, 100, 60), NOW).length, 0);
+  check('fallback candidates: one broken day does not stop another', br.emailFallbackCandidates([...run(AT, 100, 60), ...run(AT - DAY, 39, 2)], NOW).length, 2);
+  check('fallback candidates: today is too soon', br.emailFallbackCandidates(run(NOW - 3600e3, 40, 2), NOW).length, 0);
+  check('verdict reports the fallback', / 13 con correo inválido pasaron a WhatsApp\.$/.test(br.verdictLine({ mode: 'live', picked: 150, eligible: 900, health: { level: 'green', checked: 0 }, paused: null, email: { tagged: 59, health: null, paused: null, fallback: 13 } })), true);
+  const SRC2 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  const block = SRC2.slice(SRC2.indexOf('const emailToWhatsapp = []'), SRC2.indexOf('const walk = await backlogReact.takeUntilCap'));
+  check('index: leaves the email workflow before the WhatsApp tag', block.indexOf("method: 'DELETE'") > 0 && block.indexOf("method: 'DELETE'") < block.indexOf('CONFIG.enrolTag'), true);
+  check('index: a failed removal stops the move', /if \(!res\.ok\) throw/.test(block), true);
+  check('index: fallback writes only in live mode', /verdict === 'whatsapp' && mode === 'live'/.test(block), true);
+  check('index: fallback leads use slots of the limit', /\}, limit - emailToWhatsapp\.length, maxExamined\)/.test(SRC2), true);
+}
 // Daily cap counts tagged leads only (2026-12-01: held leads ate the cap, 150 fell to 49).
 (async () => {
   const cands = Array.from({ length: 300 }, (_, i) => ({ id: i, kind: i % 3 === 0 ? 'hold' : 'tag' }));
