@@ -19906,6 +19906,23 @@ const AGENT_EVENTS_CHANNEL = process.env.AGENT_EVENTS_CHANNEL || AGENT_CHANNEL;
 const AGENT_EVENTS_STALE_REALERT_MS = 6 * 60 * 60 * 1000;
 let agentEventsStaleAlertAt = 0;
 
+// How long each open problem has been raised (lib/agentEvents.js subjectAge),
+// for the age line of the red DM and of the brief. Best effort: a history that
+// cannot be read means no age line, never a late or missing alert.
+async function loadAgentEventAges(now) {
+  try {
+    const since = new Date(now.getTime() - agentEvents.AGE_LOOKBACK_DAYS * 86400e3).toISOString();
+    const { data, error } = await supabase.from('agent_events')
+      .select('source, kind, subject_key, created_at, acked_at')
+      .in('kind', ['needs_human', 'error']).gte('created_at', since).limit(2000);
+    if (error) throw new Error(error.message);
+    return agentEvents.agesBySubject(data || []);
+  } catch (err) {
+    console.error(`[agent-events] age read failed, alerts go out without it: ${err.message}`);
+    return new Map();
+  }
+}
+
 async function loadAgentEventsContext(now) {
   const sixAgo = new Date(now.getTime() - agentEvents.ERROR_COLLAPSE_MS).toISOString();
   // CR midnight (UTC-6, no DST) for the daily budget.
@@ -19937,7 +19954,7 @@ async function loadAgentEventsContext(now) {
     const k = agentEvents.collapseKey(r);
     recentRedDms.set(k, Math.max(recentRedDms.get(k) || 0, new Date(r.consumed_at).getTime()));
   }
-  return { recentErrorPosts, usedToday, recentRedDms };
+  return { recentErrorPosts, usedToday, recentRedDms, subjectAges: await loadAgentEventAges(now) };
 }
 
 async function pollAgentEvents() {
@@ -19953,8 +19970,8 @@ async function pollAgentEvents() {
     for (const d of agentEvents.planBatch(rows, { ...ctx, now })) {
       if (mode === 'live') {
         try {
-          if (d.route === 'dm_ron') await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: agentEvents.formatLive(d.evt) });
-          else if (d.route === 'post_error') await postToSlack(AGENT_EVENTS_CHANNEL, agentEvents.formatLive(d.evt));
+          if (d.route === 'dm_ron') await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: agentEvents.formatLive(d.evt, d.age) });
+          else if (d.route === 'post_error') await postToSlack(AGENT_EVENTS_CHANNEL, agentEvents.formatLive(d.evt, d.age));
         } catch (err) {
           // Left unconsumed: the next poll retries, and the stale check below
           // speaks up if it keeps failing.
@@ -26489,7 +26506,8 @@ async function collectClarityAgents(now) {
   const channelUrl = (source) => source === 'axon'
     ? `https://slack.com/app_redirect?channel=${AXON_OPS_CHANNEL}`
     : 'https://supabase.com/dashboard/project/zbuqpdwjpxgsetduhjeo/editor';
-  return { candidates: agentEvents.briefCandidates(data || [], { channelUrl, now }), scanned: (data || []).length };
+  const ages = (data || []).length ? await loadAgentEventAges(now) : new Map();
+  return { candidates: agentEvents.briefCandidates(data || [], { channelUrl, ages, now }), scanned: (data || []).length };
 }
 
 // Second Google account (contact@) uses the same OAuth client with its own
