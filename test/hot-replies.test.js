@@ -213,5 +213,16 @@ check('10f header without items fails', hr.validateSetterDigest(`🔥 *${hr.SETT
 check('10g header count must match the items', hr.validateSetterDigest(sd[0].text.replace('(2).', '(3).')), 'header count 3 does not match 2 item(s)');
 check('10h a placeholder value fails even with the structure intact', hr.validateSetterDigest(sd[1].text.replace('Lead B', 'undefined')), 'placeholder value');
 
+// A failed send is not an answer (2026-12-05).
+{
+  const t = Date.parse('2026-12-01T15:00:00Z');
+  const failedOut = { id: 'f1', direction: 'outbound', messageType: 'TYPE_WHATSAPP', body: 'Hola!', dateAdded: new Date(t + 60e3).toISOString(), source: 'app', userId: '', status: 'failed' };
+  const okOut = { ...failedOut, id: 'f2', status: 'delivered' };
+  check('11a a failed send leaves the lead waiting', !!hr.analyzeThread([inMsg(t, 'me interesa'), failedOut]), true);
+  check('11b a delivered send still answers', hr.analyzeThread([inMsg(t, 'me interesa'), okOut]), null);
+  check('11c a failed send is not the first answer', hr.firstAnswerAfter([inMsg(t, 'hola'), failedOut], t), null);
+  check('11d isFailedSend', [hr.isFailedSend(failedOut), hr.isFailedSend(okOut), hr.isFailedSend({ status: 'FAILED' })], [true, false, true]);
+}
+
 if (failures) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
 console.log('\nall hot reply checks passed');

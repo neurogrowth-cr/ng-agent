@@ -23740,17 +23740,21 @@ async function guardianRun(now, mode, stats, correlationId) {
       }
       const screen = guardian.guardianScreen(c, { now, clientEmails, igHeld, personalTag: PERSONAL_CONTACT_TAG, offTag: GUARDIAN_OFF_TAG });
       if (!screen.keep) { skip(screen.reason); return; }
-      // The backlog campaign chases these by WhatsApp template; the guardian only
-      // steps in once the lead writes back.
-      if (!convo && backlogReact.inCampaign(c.tags)) { skip('backlog_campaign'); return; }
+      // The backlog campaign chases these by template; the guardian only steps in
+      // once the lead writes back. Their thread is read (within the silent read cap
+      // of this run) because a reply can hide behind a failed send: on 2026-11-25 an
+      // interested email reply was followed by a failed WhatsApp and sat ten days.
+      const campaignSilent = !convo && backlogReact.inCampaign(c.tags);
       if (openConvos.has(c.id)) { skip('card_waiting'); return; }
       // Only silent cards are rationed: a lead who wrote to us is never capped.
-      if (!convo && cardsToday >= GUARDIAN_MAX_CARDS_PER_DAY) { stats.dayCapHit = true; skip('day_cap'); return; }
+      if (!convo && !campaignSilent && cardsToday >= GUARDIAN_MAX_CARDS_PER_DAY) { stats.dayCapHit = true; skip('day_cap'); return; }
       // Email threads expanded into their records, each reduced to the words that
       // email added (no HTML, no quoted original).
       const messages = await guardianExpandEmail(await guardianMessages(c));
       stats.leadsRead++;
       const thread = guardian.threadState(messages, { isAutomatedBody: strikeIsAutomatedBody });
+      if (campaignSilent) stats.campaignRead = (stats.campaignRead || 0) + 1;
+      if (guardian.campaignSkip({ fromSilentPath: !convo, inCampaign: campaignSilent, leadSpokeLast: thread.leadSpokeLast })) { skip('backlog_campaign'); return; }
       // Email replies count as the lead writing (2026-12-03: they were skipped as
       // lead_waiting_unanalyzed and no card was made).
       const analysis = thread.leadSpokeLast
