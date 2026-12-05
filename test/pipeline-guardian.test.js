@@ -558,5 +558,30 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   check('without the email channel it stays unanalyzed (the old skip)', pg.decideAction({ analysis: hr.analyzeThread(thread, {}), thread: ts, contact: {}, stageId: S.STRIKE_1, now: NOW }).reason, 'lead_waiting_unanalyzed');
 }
 
+// ── a failed send is not our answer (2026-12-05) ──
+{
+  const failed = (msAgo, body, type = 'TYPE_WHATSAPP') => outMsg(msAgo, body, type, { status: 'failed' });
+  const thread = [wf(10 * DAY + H, 'Hola, sigue interesado?', 'TYPE_EMAIL'), inMsg(10 * DAY, 'si claro, me interesa', 'TYPE_EMAIL'), failed(10 * DAY - 3 * MIN, 'Hola!')];
+  const ts = pg.threadState(thread, { isAutomatedBody: () => false });
+  check('failed send after a reply: the lead spoke last', [ts.leadSpokeLast, ts.channel, ts.outboundSinceInbound], [true, 'email', 0]);
+  const a = hr.analyzeThread(thread, { leadChannels: pg.GUARDIAN_LEAD_CHANNELS });
+  check('failed send after a reply: the reply is still waiting', [!!a, a && a.channel], [true, 'TYPE_EMAIL']);
+  const d = pg.decideAction({ analysis: a, intent: 'interested', verdict: 'hot', thread: ts, contact: { email: 'lead@example.test', phone: '+50600000000' }, stageId: S.STRIKE_3, now: NOW });
+  check('failed send after a reply: card on email, not WhatsApp', [d.kind, d.channel], ['signal', 'email']);
+  const delivered = [inMsg(2 * H, 'Hola'), outMsg(H, 'Hola, a quién le vende?', 'TYPE_WHATSAPP', { status: 'delivered' })];
+  check('a delivered send is still our last message', pg.threadState(delivered).leadSpokeLast, false);
+  const failedStrike = [inMsg(5 * DAY, 'Hola'), outMsg(4 * DAY, 'a quién le vende?'), failed(DAY, 'Sigue ahí?')];
+  const fs2 = pg.threadState(failedStrike);
+  check('a failed strike is not a strike and not our last message', [fs2.strikesSent, fs2.lastOutboundAt], [0, NOW - 4 * DAY]);
+  check('campaign: silent lead still skipped', pg.campaignSkip({ fromSilentPath: true, inCampaign: true, leadSpokeLast: false }), true);
+  check('campaign: lead who replied is not skipped', pg.campaignSkip({ fromSilentPath: true, inCampaign: true, leadSpokeLast: true }), false);
+  check('campaign: inbound path is never skipped', pg.campaignSkip({ fromSilentPath: false, inCampaign: true, leadSpokeLast: false }), false);
+  check('campaign: non-campaign silent card unaffected', pg.campaignSkip({ fromSilentPath: true, inCampaign: false, leadSpokeLast: false }), false);
+  const SRC = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  const i = SRC.indexOf('const campaignSilent = !convo && backlogReact.inCampaign(c.tags);');
+  check('index: campaign cards are skipped only after the thread is read', i > 0 && SRC.indexOf('guardian.threadState(messages', i) < SRC.indexOf('guardian.campaignSkip(', i), true);
+  check('index: the old pre-read campaign skip is gone', /if \(!convo && backlogReact\.inCampaign\(c\.tags\)\) \{ skip\('backlog_campaign'\)/.test(SRC), false);
+}
+
 if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
 console.log('\nall checks passed');
