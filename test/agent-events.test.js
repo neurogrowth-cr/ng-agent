@@ -112,5 +112,45 @@ check('7e  repeat red error collapses', ev.routeEvent(red(1, { kind: 'error' }),
 const day3 = ev.planBatch([red(1), red(2), red(3, { subject_key: 'campaign:10' }), red(4, { subject_key: 'campaign:10' })], { now: NOW });
 check('7f  same batch: one DM per campaign, rest to the brief', day3.map(d => d.route), ['dm_ron', 'clarity', 'dm_ron', 'clarity']);
 
+// ── 8. How long a problem has been open (Ron, 2026-12-05). One campaign was
+// raised on 10 working days and every alert looked new; nobody acknowledged it.
+const at = (iso, over = {}) => ({ source: 'axon', kind: 'needs_human', severity: 'red', subject_key: 'campaign:9', created_at: iso, acked_at: null, ...over });
+const TEN = ['2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27', '2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03'].map(d => at(`${d}T13:00:00Z`));
+const age10 = ev.subjectAge(TEN);
+check('8a  ten days raised, first seen Nov 20', [age10.days, age10.firstSeen, age10.events], [10, '2026-11-20T13:00:00.000Z', 10]);
+check('8b  the phrase', ev.agePhrase(age10), 'raised on 10 days since Nov 20, not acknowledged');
+check('8c  first day says nothing', ev.agePhrase(ev.subjectAge([TEN[0]])), null);
+check('8d  two alerts on one day are one day', ev.subjectAge([at('2026-11-20T13:00:00Z'), at('2026-11-20T19:00:00Z')]).days, 1);
+check('8e  the CR day decides, not the UTC day', ev.subjectAge([at('2026-11-20T13:00:00Z'), at('2026-11-21T03:00:00Z')]).days, 1);
+const acked = [...TEN.slice(0, 6).map(e => ({ ...e, acked_at: '2026-11-28T15:00:00Z' })), ...TEN.slice(6)];
+check('8f  an acknowledgement starts the count again', [ev.subjectAge(acked).days, ev.agePhrase(ev.subjectAge(acked))], [4, 'raised on 4 days since Nov 30, not acknowledged']);
+check('8g  everything acknowledged: nothing open', ev.subjectAge(TEN.map(e => ({ ...e, acked_at: '2026-12-04T15:00:00Z' }))), null);
+const back = ev.subjectAge([...TEN.slice(0, 8), at('2026-12-20T13:00:00Z'), at('2026-12-21T13:00:00Z')]);
+check('8g2 it cleared and came back weeks later: a new problem', [back.days, back.firstSeen], [2, '2026-12-20T13:00:00.000Z']);
+check('8g3 a long weekend does not reset it', ev.subjectAge([at('2026-11-26T13:00:00Z'), at('2026-12-01T13:00:00Z')]).days, 2);
+check('8h  no rows, a broken date, no age', [ev.subjectAge([]), ev.subjectAge([at('not a date')]), ev.agePhrase(null), ev.agePhrase({ days: 3, firstSeen: 'x' })], [null, null, null, null]);
+const ages = ev.agesBySubject([...TEN, at('2026-12-03T13:00:00Z', { subject_key: 'campaign:10' }), at('2026-12-03T13:00:00Z', { kind: 'job_done', subject_key: 'run:1' }), at('2026-12-03T13:00:00Z', { source: 'evil' })]);
+check('8i  ages keyed by source and subject, job_done and unknown sources out', [...ages.keys()].sort(), ['axon|campaign:10', 'axon|campaign:9']);
+const DEC3 = new Date('2026-12-03T13:05:00Z');
+const live = ev.formatLive({ ...TEN[9], summary: 'Campaign X sends as another client' }, age10);
+check('8j  the DM carries the age', live, '🔴 *AXON needs a human*: Campaign X sends as another client\n_campaign:9_\nRaised on 10 days since Nov 20, not acknowledged.');
+check('8k  no age, the text of before', ev.formatLive(mk(1)), '⚠️ *AXON error*: Factory run failed\n_run:abc_');
+check('8l  the age line passes its contract', /\nRaised on \d+ days since [A-Z][a-z]{2} \d{1,2}, not acknowledged\.$/.test(live) && !/NaN|undefined|Invalid Date|on [01] days/.test(live), true);
+// A red problem nobody acknowledged reaches Ron again after 3 days, not 7.
+const dm = (daysAgo) => new Map([['axon|campaign:9', DEC3.getTime() - daysAgo * day]]);
+const route8 = (ctx) => ev.routeEvent({ ...TEN[9], id: 99 }, { now: DEC3, ...ctx });
+check('8m  open and DMed 2 days ago: the brief', route8({ recentRedDms: dm(2), subjectAges: ages }).route, 'clarity');
+check('8n  open and DMed 4 days ago: DM again', [route8({ recentRedDms: dm(4), subjectAges: ages }).route, route8({ recentRedDms: dm(4), subjectAges: ages }).reason], ['dm_ron', 'red, still open 3 days after the last DM']);
+check('8o  age not readable: the week stands', route8({ recentRedDms: dm(4) }).route, 'clarity');
+const ackedAges = ev.agesBySubject(acked);
+check('8p  acknowledged after the DM: the week stands', route8({ recentRedDms: new Map([['axon|campaign:9', new Date('2026-11-27T13:05:00Z').getTime()]]), subjectAges: ackedAges }).route, 'clarity');
+const planned8 = ev.planBatch([{ ...TEN[9], id: 99 }], { now: DEC3, recentRedDms: dm(4), subjectAges: ages });
+check('8q  the batch hands the age to the sender', [planned8[0].route, planned8[0].age.days], ['dm_ron', 10]);
+// The brief says how long each line has been raised.
+const b8 = (id, iso, over = {}) => ({ id, created_at: iso, source: 'axon', kind: 'needs_human', subject_key: 'campaign:9', summary: 'Campaign X sends as another client', acked_at: null, ...over });
+const brief8 = ev.briefCandidates([b8(50, '2026-12-03T13:00:00Z'), b8(51, '2026-12-03T13:00:00Z', { subject_key: 'campaign:10', summary: 'Launch QA failed for Y' })], { ages, now: DEC3 });
+check('8r  brief lines carry the age from the second day', brief8[0].snippet, 'Campaign X sends as another client (raised on 10 days since Nov 20, not acknowledged) | Launch QA failed for Y');
+check('8s  no ages given: the brief of before', ev.briefCandidates([b8(50, '2026-12-03T13:00:00Z')], { now: DEC3 })[0].snippet, 'Campaign X sends as another client');
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nagent-events: all checks passed');
