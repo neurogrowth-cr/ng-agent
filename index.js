@@ -19932,7 +19932,12 @@ async function runAlertFirstLook(correlationId) {
         .catch((e) => console.error('[alert-first-look] channel post failed:', e.message));
     }
   }
-  const dm = alertFirstLook.formatRunDm({ items: live ? [] : items, failed, unreadable: reportUnreadable, dropped: live ? [] : newDropped, dry: !live });
+  // Part 5: a vendor alert that was a false alarm twice in 30 days (live: backlog row; dry run: a line in the DM).
+  const vendorFresh = items.map((it) => ({ action: 'vendor_verdict', status: it.verdict.verdict, created_at: now.toISOString(),
+    output: { key: alertFirstLook.emailKey(it.email), vendor: it.cls.vendor, shape: it.cls.shape, subject: alertFirstLook.safeLine(it.email.subject, 160), verdict: it.verdict.verdict, reason: alertFirstLook.safeLine(it.verdict.reason, 300) } }));
+  const vendorRepeats = await aflBacklogRepeats(vendorFresh, live, correlationId, now);
+  let dm = alertFirstLook.formatRunDm({ items: live ? [] : items, failed, unreadable: reportUnreadable, dropped: live ? [] : newDropped, dry: !live });
+  if (vendorRepeats.length) dm = [dm || `${live ? '' : '[DRY RUN] '}Alert first look: vendor alerts.`, ...vendorRepeats.map((b) => `• ${live ? '*Added to the backlog*' : '*Would add to the backlog*'}: ${b.title}`)].join('\n');
   if (dm) {
     if (!live) for (const d of newDropped) aflDroppedReported.add(d.key);
     await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: dm, unfurl_links: false, unfurl_media: false })
@@ -19983,6 +19988,113 @@ async function runAlertFirstLookDivergence(correlationId) {
 
 cron.schedule('10 7-19 * * 1-5', wrapCronJob('runAlertFirstLook', async (c) => { await runAlertFirstLook(c); }, { timeoutMs: 10 * 60 * 1000 }), { timezone: 'America/Costa_Rica' });
 cron.schedule('40 19 * * 1-5', wrapCronJob('runAlertFirstLookDivergence', async (c) => { await runAlertFirstLookDivergence(c); }), { timezone: 'America/Costa_Rica' });
+
+// ─── ALERT FIRST LOOK, PARTS 2 AND 5: AGENT ALERTS AND REPEAT FALSE ALARMS ───
+// Recipe ~/automations/ops/recipes/alert-first-look.md; plan of record UPDATE
+// 2026-12-05 decisions 1 and 5 (Ron lifted the hold the same day). Every 30
+// minutes on weekdays: each open red or needs_human agent event (one subject
+// = one problem) gets one verdict a day (false_alarm, still_true, cleared)
+// from the event, its payload and at most 3 read-only portal queries. Pure
+// half in lib/agentFirstLook.js. Same switches as part 3:
+// ALERT_FIRST_LOOK_MODE (dry_run: one DM to Ron per run with verdicts; live:
+// the same DM untagged, and the brief line carries the verdict) and
+// ALERT_FIRST_LOOK_DISABLED. A false alarm whose signature (an agent check,
+// or a vendor's alert subject) was a false alarm twice in 30 days becomes a
+// max_backlog row (check_broken) in live, and a "would add" line in dry run.
+// Reads only: no pause, no acknowledgement, nothing marked handled.
+const agentFirstLook = require('./lib/agentFirstLook');
+const AGFL_RUN_CAP = 8;
+
+// One verdict, contract checked, one reprompt. Returns { verdict } or { problems }.
+async function agflVerdict(item, correlationId) {
+  let problems = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await callClaude([{ role: 'user', content: agentFirstLook.buildPrompt(item, { problems }) }], 3, null, correlationId, {
+      systemAppend: agentFirstLook.SYSTEM_APPEND,
+      finalTool: agentFirstLook.verdictTool(),
+      onlyTools: portalPg ? ['query_portal_db'] : [],
+      callSite: 'agent_first_look',
+    });
+    const verdict = r && r.structured;
+    const check = agentFirstLook.validateAgentVerdict(verdict, item.evt);
+    if (check.ok) return { verdict };
+    problems = check.problems;
+  }
+  return { problems };
+}
+
+// Repeat false alarms of this run's verdicts. Live: a backlog row (merged by
+// slug, so a third and a fourth bump `occurrences`). Dry run: returned for the
+// DM only. Never throws.
+async function aflBacklogRepeats(fresh, live, correlationId, now = new Date()) {
+  if (!fresh.some((r) => r.status === 'false_alarm')) return [];
+  try {
+    const rows = await aflReadRows(now.getTime() - (agentFirstLook.REPEAT_WINDOW_DAYS + 1) * 86400e3, ['agent_verdict', 'vendor_verdict']);
+    const freshKeys = new Set(fresh.map((f) => f.output && (f.output.day_key || f.output.key)));
+    const stored = rows.filter((r) => !(r.output && freshKeys.has(r.output.day_key || r.output.key)));
+    const repeats = agentFirstLook.repeatFalseAlarms(stored, fresh, now);
+    if (live) {
+      for (const b of repeats) {
+        await recordBacklogItem({ kind: 'check_broken', slug: maxBacklog.slugify('check_broken', agentFirstLook.backlogTopic(b.signature)),
+          title: b.title, summary: b.summary, times: b.times, correlation_id: correlationId });
+      }
+    }
+    return repeats;
+  } catch (e) {
+    console.error('[alert-first-look] repeat false alarm check failed:', e.message);
+    return [];
+  }
+}
+
+async function runAgentFirstLook(correlationId) {
+  if (alertFirstLook.disabled() || agentEvents.eventsMode() === 'off') return;
+  const live = alertFirstLook.mode() === 'live';
+  const now = new Date();
+  const since = new Date(now.getTime() - agentEvents.AGE_LOOKBACK_DAYS * 86400e3).toISOString();
+  const { data: evs, error } = await supabase.from('agent_events')
+    .select('id, created_at, source, kind, severity, subject_key, summary, payload, acked_at, idempotency_key')
+    .in('kind', ['needs_human', 'error', 'job_done']).gte('created_at', since)
+    .order('created_at', { ascending: false }).limit(2000);
+  if (error) throw new Error(`agent_events read: ${error.message}`);
+  const ages = agentEvents.agesBySubject(evs || []);
+  const cleared = agentEvents.clearedSubjects(evs || []);
+  const open = agentFirstLook.openSubjects(evs || [], { ages, cleared, now });
+  if (!open.length) return;
+  // Dedupe state first: unreadable means nothing runs (a verdict storm is worse than a skipped half hour).
+  const done = agentFirstLook.verdictedKeys(await aflReadRows(now.getTime() - 2 * 86400e3, ['agent_verdict', 'agent_contract_failed']));
+  const todo = open.filter((o) => !done.has(agentFirstLook.verdictKey(o.key, now))).slice(0, AGFL_RUN_CAP);
+  const items = [], failed = [], fresh = [];
+  for (const o of todo) {
+    const dayKey = agentFirstLook.verdictKey(o.key, now);
+    const signature = agentFirstLook.agentSignature(o.evt.source, o.check);
+    const base = { key: o.key, day_key: dayKey, source: o.evt.source, kind: o.evt.kind, severity: o.evt.severity, check: o.check, signature,
+      event_id: o.evt.id, days_raised: o.age.days, first_seen: o.age.firstSeen, summary: alertFirstLook.safeLine(o.evt.summary, 200), mode: live ? 'live' : 'dry_run' };
+    try {
+      const res = await agflVerdict(o, correlationId);
+      if (res.problems) {
+        failed.push({ evt: o.evt, problems: res.problems });
+        logActivity({ event_type: 'alert_first_look', event_source: 'cron', action: 'agent_contract_failed', status: 'error',
+          output: { ...base, problems: res.problems.map((p) => alertFirstLook.safeLine(p, 200)) }, correlation_id: correlationId });
+        continue;
+      }
+      const v = res.verdict;
+      items.push({ evt: o.evt, age: o.age, verdict: v });
+      const output = { ...base, verdict: v.verdict, reason: alertFirstLook.safeLine(v.reason, 300),
+        evidence: (v.evidence || []).map((e) => alertFirstLook.safeLine(e, 200)).filter(Boolean), next_step: alertFirstLook.safeLine(v.next_step || '', 200) };
+      fresh.push({ action: 'agent_verdict', status: v.verdict, output, created_at: now.toISOString() });
+      logActivity({ event_type: 'alert_first_look', event_source: 'cron', action: 'agent_verdict', status: v.verdict, output, correlation_id: correlationId });
+    } catch (e) {
+      // Not recorded: the next run tries again.
+      console.error(`[agent-first-look] verdict for ${o.key} failed: ${e.message}`);
+    }
+  }
+  const backlog = await aflBacklogRepeats(fresh, live, correlationId, now);
+  const dm = agentFirstLook.formatRunDm({ items, failed, backlog, dry: !live });
+  if (dm) await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: dm, unfurl_links: false, unfurl_media: false })
+    .catch((e) => console.error('[agent-first-look] DM failed:', e.message));
+  console.log(`[agent-first-look] ${live ? 'live' : 'dry run'}: ${open.length} open, ${todo.length} to look at, ${items.length} verdicts, ${failed.length} failed the contract, ${backlog.length} repeat false alarm(s)`);
+}
+cron.schedule('25,55 7-19 * * 1-5', wrapCronJob('runAgentFirstLook', async (c) => { await runAgentFirstLook(c); }, { timeoutMs: 10 * 60 * 1000 }), { timezone: 'America/Costa_Rica' });
 console.log(`Registered static cron: alert first look on vendor emails (10 7-19 * * 1-5, ${alertFirstLook.disabled() ? 'disabled' : alertFirstLook.mode()}) + daily divergence (40 19 * * 1-5)`);
 // ─── END ALERT FIRST LOOK ────────────────────────────────────────────────────
 
@@ -25291,6 +25403,7 @@ const STATIC_CRON_SCHEDULES = {
   checkClarityBriefPosted:      '15 7 * * 1-5',
   runAlertFirstLook:            '10 7-19 * * 1-5',
   runAlertFirstLookDivergence:  '40 19 * * 1-5',
+  runAgentFirstLook:            '25,55 7-19 * * 1-5',
 };
 
 // How long may pass with no successful run before something is wrong?
@@ -26764,7 +26877,13 @@ async function collectClarityAgents(now) {
     ? `https://slack.com/app_redirect?channel=${AXON_OPS_CHANNEL}`
     : 'https://supabase.com/dashboard/project/zbuqpdwjpxgsetduhjeo/editor';
   const { ages, cleared } = (data || []).length ? await loadAgentEventAges(now) : { ages: new Map(), cleared: new Set() };
-  return { candidates: agentEvents.briefCandidates(data || [], { channelUrl, ages, cleared, now }), scanned: (data || []).length };
+  // Live only: the line says Max's verdict of today (alert first look, part 2). Best effort.
+  let verdicts = new Map();
+  if ((data || []).length && alertFirstLook.mode() === 'live' && !alertFirstLook.disabled()) {
+    try { verdicts = agentFirstLook.todaysVerdicts(await aflReadRows(now.getTime() - 86400e3, ['agent_verdict']), now); }
+    catch (e) { console.error('[clarity] agent verdicts read failed:', e.message); }
+  }
+  return { candidates: agentEvents.briefCandidates(data || [], { channelUrl, ages, cleared, verdicts, now }), scanned: (data || []).length };
 }
 
 // Second Google account (contact@) uses the same OAuth client with its own
