@@ -1557,3 +1557,11 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - Tests: `test/agent-events.test.js` section 8; all 107 test files pass.
 - Not seen in production yet: a repeat. It needs an agent to raise one problem on a second day.
 - Next in the plan, not built: the verdict (false alarm, still true, cleared). Finding of 12-05: Max's key cannot read `axon.write_log` (RLS, no policy for anon), where the check detail and the sent-copy result live, and that table also holds lead captures, so it should not be opened. The evidence has to travel in the event's payload, which is an ng-axon change first.
+
+## 2026-12-05: the alert shows the sibling's own evidence; a problem the sibling says cleared leaves the brief (#582)
+- Second half of ng-axon #468 (`47572f3`), which puts the evidence in the event because Max cannot read `axon.write_log`. Plain code, no LLM call. Plan of record UPDATE 2026-12-05 (strategy #192).
+- #582 (`cd2bd81`): `evidenceLines` (`lib/agentEvents.js`) prints `payload.details` (the sentence of each failed check, three at most) and `payload.sent_copy` ("Sent messages: none of the 17 checked since Nov 20 carries another client's name.") in the red DM and the error post, before the age line. Nothing is said about sent messages when none was checked. Sibling text is quoted, clipped and has no `<` or `>`. The brief line adds "17 sent messages checked, all clean" when that is so.
+- A `job_done` row with `payload.cleared` for the same subject closes the problem (`isClear`, `clearedSubjects`): its age starts again if it comes back, and the brief stops listing it. `acked_at` is not touched. `loadAgentEventAges` now returns `{ ages, cleared }` and reads `job_done` rows and `payload` too.
+- Tests: `test/agent-events.test.js` section 9; all 107 test files pass.
+- Not seen in production yet: an event with evidence, or a clear. Both need AXON to block a campaign on a working day.
+- Decision left for Ron: whether the LLM verdict of the plan (false alarm, still true, cleared) is still wanted now that the alert carries its evidence and closes by itself. Not built: vendor alert emails, the backlog row for a false alarm seen twice.
