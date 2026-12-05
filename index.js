@@ -19735,6 +19735,257 @@ if (MAKE_API_TOKEN) {
   console.warn('Make scenario watchdog NOT registered — MAKE_API_TOKEN is not set.');
 }
 
+// ─── ALERT FIRST LOOK: VENDOR EMAILS ─────────────────────────────────────────
+// Recipe ~/automations/ops/recipes/alert-first-look.md, step 4 (plan of record
+// UPDATE 2026-12-05, strategy #192; internal tooling outside the 90-day KRs).
+// Weekdays hourly 07:10 to 19:10 CR, Max reads new emails from vendor senders
+// (Make, Vercel, Supabase, Stripe, Resend, Railway, GitHub, Clerk) in Ron's inbox
+// and contact@, drops non-alerts by plain-code rule (lib/alertFirstLook.js) and
+// gives each alert one verdict (false_alarm, watch, needs_you) through the same
+// finalTool bridge triageAlert uses, with a verdict-only tool. The verdict must
+// pass validateFirstLook(); one reprompt, then Ron gets a DM and nothing posts.
+//
+// Reads only: Gmail messages.list and messages.get. Getting a message does not
+// mark it read; nothing here calls modify, trash, send or a label endpoint.
+// Max never answers a vendor and never says he fixed something.
+//
+// Dedupe, restart safe, no new table: one agent_activity row per email
+// (event_type alert_first_look, output.key = Message-ID), read back every run.
+// Mode: ALERT_FIRST_LOOK_MODE=dry_run (default: one DM to Ron per run that has
+// verdicts) | live (one line per alert in #ng-infra-alerts). Kill switch
+// ALERT_FIRST_LOOK_DISABLED=true. Going live is Ron's call.
+const alertFirstLook = require('./lib/alertFirstLook');
+const INFRA_ALERTS_CHANNEL = 'C0CJHURB9MW'; // #ng-infra-alerts
+const AFL_LOOKBACK_MS = 4 * 86400e3;        // covers Friday 19:10 to Monday 07:10
+const AFL_DEDUPE_LOOKBACK_MS = 10 * 86400e3;
+const AFL_PAGE_SIZE = 100;
+const AFL_MAX_PAGES = 4;                    // per inbox per run (GitHub notifications are many)
+const AFL_RUN_CAP = 10;                     // verdicts per run; the rest wait for the next hour
+const aflMetaCache = new Map();             // `${mailbox}:${id}` -> email metadata (immutable)
+const aflUnreadableNotified = new Map();    // inbox label -> CR day, so a dead token DMs once a day
+const aflDroppedReported = new Set();       // dropped emails already listed in a DM (per process)
+
+// A function, not a const array: CLARITY_RON_EMAIL is declared further down.
+function aflInboxes() {
+  return [
+    { account: 'ron', mailbox: CLARITY_RON_EMAIL, label: "Ron's inbox" },
+    { account: 'contact', mailbox: CLARITY_CONTACT_EMAIL, label: 'contact@' },
+  ];
+}
+
+function aflGmail(box) {
+  return google.gmail({ version: 'v1', auth: box.account === 'contact' ? clarityContactGoogleAuth() : getGoogleAuth() });
+}
+
+// Vendor emails received after afterMs, headers only (no body). Throws when the
+// inbox cannot be read; the caller turns that into "could not check".
+async function aflListVendorEmails(box, afterMs) {
+  const gmail = aflGmail(box);
+  const q = alertFirstLook.gmailQuery(afterMs / 1000);
+  const emails = [];
+  let pageToken;
+  for (let page = 0; page < AFL_MAX_PAGES; page++) {
+    const list = await gmail.users.messages.list({ userId: 'me', maxResults: AFL_PAGE_SIZE, q, pageToken });
+    for (const m of list.data.messages || []) {
+      const ck = `${box.mailbox}:${m.id}`;
+      let em = aflMetaCache.get(ck);
+      if (!em) {
+        const msg = await gmail.users.messages.get({ userId: 'me', id: m.id, format: 'metadata', metadataHeaders: ['From', 'Subject', 'Message-ID'] });
+        const d = msg.data;
+        const labels = d.labelIds || [];
+        const h = (n) => ((((d.payload && d.payload.headers) || []).find((x) => String(x.name).toLowerCase() === n.toLowerCase())) || {}).value || '';
+        em = {
+          id: d.id, mailbox: box.mailbox, mailboxLabel: box.label, account: box.account,
+          from: h('From'), subject: h('Subject'), messageId: h('Message-ID'),
+          date: new Date(Number(d.internalDate)).toISOString(), body: '',
+          sent: labels.includes('SENT') || labels.includes('DRAFT'),
+        };
+        if (aflMetaCache.size > 5000) aflMetaCache.clear();
+        aflMetaCache.set(ck, em);
+      }
+      if (!em.sent) emails.push(em);
+    }
+    pageToken = list.data.nextPageToken;
+    if (!pageToken) break;
+  }
+  return { emails, capped: Boolean(pageToken) };
+}
+
+async function aflFetchBody(box, id) {
+  const msg = await aflGmail(box).users.messages.get({ userId: 'me', id, format: 'full' });
+  return alertFirstLook.extractText(msg.data.payload, msg.data.snippet);
+}
+
+async function aflReadRows(sinceMs, actions) {
+  const { data, error } = await portalSupabase.from('agent_activity')
+    .select('action, output, created_at')
+    .eq('event_type', 'alert_first_look').in('action', actions)
+    .gte('created_at', new Date(sinceMs).toISOString())
+    .order('created_at', { ascending: false }).limit(1000);
+  if (error) throw new Error(`agent_activity read: ${error.message}`);
+  return data || [];
+}
+
+// Read every inbox once. Unreadable inboxes come back as { label, error }.
+async function aflCollect(afterMs, { beforeMs = Infinity } = {}) {
+  const kept = [], dropped = [], unreadable = [];
+  const seen = new Set();
+  for (const box of aflInboxes()) {
+    let res;
+    try { res = await aflListVendorEmails(box, afterMs); }
+    catch (e) { unreadable.push({ label: box.label, error: String(e && e.message || e) }); continue; }
+    for (const em of res.emails) {
+      if (Date.parse(em.date) >= beforeMs) continue;
+      const key = alertFirstLook.emailKey(em);
+      if (seen.has(key)) continue;   // the same email delivered to both inboxes
+      seen.add(key);
+      const cls = alertFirstLook.classifyEmail(em);
+      if (cls.keep) kept.push({ key, email: em, box, cls });
+      else if (cls.vendor) dropped.push({ key, vendor: cls.vendor, subject: em.subject, reason: cls.reason });
+    }
+    if (res.capped) console.warn(`[alert-first-look] ${box.label}: more than ${AFL_MAX_PAGES * AFL_PAGE_SIZE} vendor emails in the window, the oldest were not read`);
+  }
+  return { kept, dropped, unreadable };
+}
+
+// One verdict, contract checked, one reprompt. Returns { verdict } or { problems }.
+async function aflVerdict(t, seen, correlationId) {
+  let problems = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await callClaude([{ role: 'user', content: alertFirstLook.buildPrompt(t.email, t.cls, { seen, problems }) }], 3, null, correlationId, {
+      systemAppend: alertFirstLook.SYSTEM_APPEND,
+      finalTool: alertFirstLook.verdictTool(t.cls.allowed),
+      onlyTools: t.cls.vendor === 'make' && MAKE_API_TOKEN ? ['make_list_dlqs', 'make_get_dlq'] : [],
+      callSite: 'alert_first_look',
+    });
+    const verdict = r && r.structured;
+    const check = alertFirstLook.validateFirstLook(verdict, t.email, t.cls);
+    if (check.ok) return { verdict };
+    problems = check.problems;
+  }
+  return { problems };
+}
+
+function aflUnreadableToReport(unreadable, now) {
+  const day = agentEvents.crDay(now);
+  return unreadable.filter((u) => {
+    if (aflUnreadableNotified.get(u.label) === day) return false;
+    aflUnreadableNotified.set(u.label, day);
+    return true;
+  });
+}
+
+async function runAlertFirstLook(correlationId) {
+  if (alertFirstLook.disabled()) return;
+  const live = alertFirstLook.mode() === 'live';
+  const now = new Date();
+  // Dedupe state first. Unreadable means nothing runs this hour: a re-verdict
+  // storm is worse than a skipped hour, and the divergence check sees the gap.
+  const rows = await aflReadRows(now.getTime() - AFL_DEDUPE_LOOKBACK_MS, ['vendor_verdict', 'vendor_contract_failed']);
+  const done = alertFirstLook.verdictedKeys(rows);
+  const { kept, dropped, unreadable } = await aflCollect(now.getTime() - AFL_LOOKBACK_MS);
+  const todo = kept.filter((t) => !done.has(t.key));
+  const newDropped = dropped.filter((d) => !aflDroppedReported.has(d.key));
+
+  const items = [], failed = [];
+  for (const t of todo.slice(0, AFL_RUN_CAP)) {
+    try {
+      t.email.body = await aflFetchBody(t.box, t.email.id);
+      t.cls = alertFirstLook.classifyEmail(t.email);   // again, now that the body can name the deploy environment
+      if (!t.cls.keep) continue;
+      const seen = alertFirstLook.seenThisWeek(rows, t.cls, now);
+      const res = await aflVerdict(t, seen, correlationId);
+      const base = {
+        key: t.key, gmail_id: t.email.id, mailbox: t.box.label, vendor: t.cls.vendor, shape: t.cls.shape, env: t.cls.env,
+        sender: alertFirstLook.safeLine(alertFirstLook.senderEmail(t.email.from), 120),
+        subject: alertFirstLook.safeLine(t.email.subject, 160), date: t.email.date, mode: live ? 'live' : 'dry_run',
+      };
+      if (res.problems) {
+        failed.push({ vendorName: t.cls.vendorName, subject: t.email.subject, problems: res.problems });
+        logActivity({ event_type: 'alert_first_look', event_source: 'cron', action: 'vendor_contract_failed', status: 'error',
+          output: { ...base, problems: res.problems.map((p) => alertFirstLook.safeLine(p, 200)) }, correlation_id: correlationId });
+        continue;
+      }
+      const v = res.verdict;
+      items.push({ email: t.email, cls: t.cls, verdict: v });
+      logActivity({ event_type: 'alert_first_look', event_source: 'cron', action: 'vendor_verdict', status: v.verdict,
+        output: { ...base, verdict: v.verdict, reason: alertFirstLook.safeLine(v.reason, 300),
+          evidence: (v.evidence || []).map((e) => alertFirstLook.safeLine(e, 200)).filter(Boolean),
+          next_step: alertFirstLook.safeLine(v.next_step || '', 200) },
+        correlation_id: correlationId });
+    } catch (e) {
+      // Not recorded, so the next hour tries again; the divergence check sees a gap that stays.
+      console.error(`[alert-first-look] verdict for ${t.cls.vendor} "${alertFirstLook.safeLine(t.email.subject, 80)}" failed: ${e.message}`);
+    } finally {
+      t.email.body = '';   // never keep a body around
+    }
+  }
+  for (const u of unreadable) {
+    logActivity({ event_type: 'alert_first_look', event_source: 'cron', action: 'vendor_inbox_unreadable', status: 'could_not_check',
+      output: { mailbox: u.label, error: alertFirstLook.safeLine(u.error, 200) }, correlation_id: correlationId });
+  }
+  const reportUnreadable = aflUnreadableToReport(unreadable, now);
+
+  if (live) {
+    for (const it of items) {
+      await slack.client.chat.postMessage({ channel: INFRA_ALERTS_CHANNEL, text: alertFirstLook.formatVerdictLine(it), unfurl_links: false, unfurl_media: false })
+        .catch((e) => console.error('[alert-first-look] channel post failed:', e.message));
+    }
+  }
+  const dm = alertFirstLook.formatRunDm({ items: live ? [] : items, failed, unreadable: reportUnreadable, dropped: live ? [] : newDropped, dry: !live });
+  if (dm) {
+    if (!live) for (const d of newDropped) aflDroppedReported.add(d.key);
+    await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: dm, unfurl_links: false, unfurl_media: false })
+      .catch((e) => console.error('[alert-first-look] DM failed:', e.message));
+  }
+  console.log(`[alert-first-look] ${live ? 'live' : 'dry run'}: ${kept.length} alert emails in window, ${todo.length} new, ${items.length} verdicts, ${failed.length} failed the contract, ${unreadable.length} inbox(es) unreadable, ${newDropped.length} dropped by rule.`);
+  // Never green when an inbox could not be read: the cron run records an error.
+  if (unreadable.length) throw new Error(`could not check ${unreadable.map((u) => u.label).join(' and ')}: ${unreadable.map((u) => alertFirstLook.safeLine(u.error, 120)).join('; ')}`);
+}
+
+// Daily divergence (recipe 4b): every vendor alert email the filter kept since
+// the previous check must have a verdict. A gap, or a source that cannot be
+// read, DMs Ron. Green only logs.
+async function runAlertFirstLookDivergence(correlationId) {
+  if (alertFirstLook.disabled()) return;
+  const live = alertFirstLook.mode() === 'live';
+  const now = new Date();
+  const fromMs = now.getTime() - alertFirstLook.divergenceWindowHours(now) * 3600e3;
+  const toMs = now.getTime() - 3600e3;   // the last hour may not have had its run yet
+  const tag = live ? '' : '[DRY RUN] ';
+  let rows, collected;
+  try {
+    rows = await aflReadRows(fromMs, ['vendor_verdict', 'vendor_contract_failed']);
+    collected = await aflCollect(fromMs, { beforeMs: toMs });
+  } catch (e) {
+    collected = { unreadable: [{ label: 'verdict log', error: String(e && e.message || e) }] };
+  }
+  if (collected.unreadable.length) {
+    const why = collected.unreadable.map((u) => `${u.label}: ${alertFirstLook.safeLine(u.error, 160)}`).join('; ');
+    logActivity({ event_type: 'alert_first_look', event_source: 'cron', action: 'vendor_divergence', status: 'could_not_check', output: { why }, correlation_id: correlationId });
+    await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `${tag}⚠️ Alert first look, daily check: could not check (${why}). Vendor alert emails since the last check may have no verdict.` }).catch(() => {});
+    throw new Error(`vendor divergence could not check: ${why}`);
+  }
+  const d = alertFirstLook.divergence(collected.kept.map((k) => k.email), rows);
+  logActivity({ event_type: 'alert_first_look', event_source: 'cron', action: 'vendor_divergence', status: d.level,
+    output: { matched: d.matched, with_verdict: d.withVerdict, contract_failed: d.contractFailed.length, missing: d.missing.length,
+      missing_subjects: d.missing.slice(0, 10).map((e) => alertFirstLook.safeLine(e.subject, 120)) }, correlation_id: correlationId });
+  if (!d.missing.length) return;
+  const lines = [`${tag}⚠️ Alert first look, daily check: ${d.missing.length} of ${d.matched} vendor alert email${d.matched === 1 ? '' : 's'} since the last check got no verdict.`];
+  for (const e of d.missing.slice(0, 8)) {
+    const v = alertFirstLook.vendorOf(e.from);
+    lines.push(`• ${v ? v.name : 'Vendor'} · "${alertFirstLook.safeLine(e.subject, 120)}" (${e.mailboxLabel})`);
+  }
+  if (d.contractFailed.length) lines.push(`${d.contractFailed.length} more failed the verdict contract and were sent to you when it happened.`);
+  lines.push('Read them yourself; Railway logs under [alert-first-look] say why the verdict did not happen.');
+  await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: lines.join('\n'), unfurl_links: false, unfurl_media: false }).catch(() => {});
+}
+
+cron.schedule('10 7-19 * * 1-5', wrapCronJob('runAlertFirstLook', async (c) => { await runAlertFirstLook(c); }, { timeoutMs: 10 * 60 * 1000 }), { timezone: 'America/Costa_Rica' });
+cron.schedule('40 19 * * 1-5', wrapCronJob('runAlertFirstLookDivergence', async (c) => { await runAlertFirstLookDivergence(c); }), { timezone: 'America/Costa_Rica' });
+console.log(`Registered static cron: alert first look on vendor emails (10 7-19 * * 1-5, ${alertFirstLook.disabled() ? 'disabled' : alertFirstLook.mode()}) + daily divergence (40 19 * * 1-5)`);
+// ─── END ALERT FIRST LOOK ────────────────────────────────────────────────────
+
 // AXON's heartbeat lives in Supabase, not Make, so this watch must not depend on
 // MAKE_API_TOKEN. It used to sit inside the block above and would have stopped
 // silently if that token were ever unset.
@@ -25038,6 +25289,8 @@ const STATIC_CRON_SCHEDULES = {
   runWonHandoffNotes:           '0 9,17 * * *',
   runClarityBrief:              '50 6 * * 1-5',
   checkClarityBriefPosted:      '15 7 * * 1-5',
+  runAlertFirstLook:            '10 7-19 * * 1-5',
+  runAlertFirstLookDivergence:  '40 19 * * 1-5',
 };
 
 // How long may pass with no successful run before something is wrong?
