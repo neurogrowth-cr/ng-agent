@@ -19913,13 +19913,13 @@ async function loadAgentEventAges(now) {
   try {
     const since = new Date(now.getTime() - agentEvents.AGE_LOOKBACK_DAYS * 86400e3).toISOString();
     const { data, error } = await supabase.from('agent_events')
-      .select('source, kind, subject_key, created_at, acked_at')
-      .in('kind', ['needs_human', 'error']).gte('created_at', since).limit(2000);
+      .select('source, kind, subject_key, created_at, acked_at, payload')
+      .in('kind', ['needs_human', 'error', 'job_done']).gte('created_at', since).limit(2000);
     if (error) throw new Error(error.message);
-    return agentEvents.agesBySubject(data || []);
+    return { ages: agentEvents.agesBySubject(data || []), cleared: agentEvents.clearedSubjects(data || []) };
   } catch (err) {
     console.error(`[agent-events] age read failed, alerts go out without it: ${err.message}`);
-    return new Map();
+    return { ages: new Map(), cleared: new Set() };
   }
 }
 
@@ -19954,7 +19954,7 @@ async function loadAgentEventsContext(now) {
     const k = agentEvents.collapseKey(r);
     recentRedDms.set(k, Math.max(recentRedDms.get(k) || 0, new Date(r.consumed_at).getTime()));
   }
-  return { recentErrorPosts, usedToday, recentRedDms, subjectAges: await loadAgentEventAges(now) };
+  return { recentErrorPosts, usedToday, recentRedDms, subjectAges: (await loadAgentEventAges(now)).ages };
 }
 
 async function pollAgentEvents() {
@@ -26500,14 +26500,14 @@ async function collectClarityAgents(now) {
   if (agentEvents.eventsMode() === 'off') return { candidates: [], scanned: 0 };
   const since = new Date(now.getTime() - agentEvents.BRIEF_LOOKBACK_DAYS * 86400e3).toISOString();
   const { data, error } = await supabase.from('agent_events')
-    .select('id, created_at, source, kind, subject_key, summary, acked_at')
+    .select('id, created_at, source, kind, subject_key, summary, acked_at, payload')
     .eq('route', 'clarity').is('acked_at', null).gte('created_at', since).order('created_at', { ascending: false }).limit(200);
   if (error) throw new Error(`agent_events read: ${error.message}`);
   const channelUrl = (source) => source === 'axon'
     ? `https://slack.com/app_redirect?channel=${AXON_OPS_CHANNEL}`
     : 'https://supabase.com/dashboard/project/zbuqpdwjpxgsetduhjeo/editor';
-  const ages = (data || []).length ? await loadAgentEventAges(now) : new Map();
-  return { candidates: agentEvents.briefCandidates(data || [], { channelUrl, ages, now }), scanned: (data || []).length };
+  const { ages, cleared } = (data || []).length ? await loadAgentEventAges(now) : { ages: new Map(), cleared: new Set() };
+  return { candidates: agentEvents.briefCandidates(data || [], { channelUrl, ages, cleared, now }), scanned: (data || []).length };
 }
 
 // Second Google account (contact@) uses the same OAuth client with its own

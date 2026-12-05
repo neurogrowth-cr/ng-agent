@@ -152,5 +152,37 @@ const brief8 = ev.briefCandidates([b8(50, '2026-12-03T13:00:00Z'), b8(51, '2026-
 check('8r  brief lines carry the age from the second day', brief8[0].snippet, 'Campaign X sends as another client (raised on 10 days since Nov 20, not acknowledged) | Launch QA failed for Y');
 check('8s  no ages given: the brief of before', ev.briefCandidates([b8(50, '2026-12-03T13:00:00Z')], { now: DEC3 })[0].snippet, 'Campaign X sends as another client');
 
+// ── 9. The sibling's own evidence, and its word that a problem is over
+// (ng-axon #468). On 2026-12-04 Max said "sends as another client" for
+// campaigns whose sent messages were all clean, and kept a fixed campaign in
+// the brief for a week.
+const withEvidence = { ...TEN[9], summary: 'Campaign X sends as another client',
+  payload: { campaign_id: 'x', failed: ['copy_identity'], details: ['Copy de otro cliente: prompt del mensaje 1 nombra a Mindliftleadership'], sent_copy: { checked: 17, clean: true, from: '2026-11-20', to: '2026-12-03' } } };
+check('9a  the check sentence and the sent messages', ev.evidenceLines(withEvidence), ['Check: "Copy de otro cliente: prompt del mensaje 1 nombra a Mindliftleadership"', "Sent messages: none of the 17 checked since Nov 20 carries another client's name."]);
+check('9b  the DM: sentence, subject, evidence, age last', ev.formatLive(withEvidence, age10),
+  '🔴 *AXON needs a human*: Campaign X sends as another client\n_campaign:9_\nCheck: "Copy de otro cliente: prompt del mensaje 1 nombra a Mindliftleadership"\nSent messages: none of the 17 checked since Nov 20 carries another client\'s name.\nRaised on 10 days since Nov 20, not acknowledged.');
+check('9c  a sent message that was wrong is said plainly', ev.evidenceLines({ payload: { sent_copy: { checked: 9, clean: false, from: '2026-11-23' } } }), ["Sent messages: at least one of the 9 checked since Nov 23 carries another client's name."]);
+check('9d  nothing checked is not clean: no line', [ev.evidenceLines({ payload: { sent_copy: null } }), ev.evidenceLines({ payload: { sent_copy: { checked: 0, clean: true } } }), ev.evidenceLines({ payload: { sent_copy: { checked: 'x', clean: true } } }), ev.evidenceLines({ payload: { sent_copy: { checked: 5 } } })], [[], [], [], []]);
+check('9e  no payload, the text of before', [ev.evidenceLines(mk(1)), ev.evidenceLines(null), ev.evidenceLines({ payload: [1] }), ev.formatLive(mk(1))], [[], [], [], '⚠️ *AXON error*: Factory run failed\n_run:abc_']);
+const hostile = ev.evidenceLines({ payload: { details: ['<!channel> pause "everything" <@U123>', '', 7, 'd'.repeat(400), 'fifth is cut'] } });
+check('9f  sibling text is data: no mention, quotes folded, clipped, empties and non-text out', [hostile.length, hostile[0], /[<>]/.test(hostile.join('')), hostile[1].length <= 290, hostile[2]], [3, 'Check: "!channel pause \'everything\' @U123"', false, true, 'Check: "fifth is cut"']);
+check('9f2 three check lines at most', ev.evidenceLines({ payload: { details: ['a', 'b', 'c', 'd'] } }).length, 3);
+check('9g  a bad first day drops only the date', ev.evidenceLines({ payload: { sent_copy: { checked: 3, clean: true, from: 'soon' } } }), ["Sent messages: none of the 3 checked carries another client's name."]);
+// The clear: a job_done with payload.cleared closes the problem.
+const clear = (iso, over = {}) => at(iso, { kind: 'job_done', severity: 'info', payload: { cleared: true }, ...over });
+check('9h  isClear reads only a job_done that says cleared', [ev.isClear(clear('2026-12-04T13:00:00Z')), ev.isClear(at('2026-12-04T13:00:00Z', { kind: 'job_done', payload: {} })), ev.isClear(at('2026-12-04T13:00:00Z', { payload: { cleared: true } })), ev.isClear(null)], [true, false, false, false]);
+check('9i  cleared: nothing open', ev.subjectAge([...TEN, clear('2026-12-04T13:00:00Z')]), null);
+const again = ev.subjectAge([...TEN, clear('2026-12-04T13:00:00Z'), at('2026-12-07T13:00:00Z'), at('2026-12-08T13:00:00Z')]);
+check('9j  raised again after the clear: a new count', [again.days, again.firstSeen], [2, '2026-12-07T13:00:00.000Z']);
+const hist = [...TEN, clear('2026-12-04T13:00:00Z'), at('2026-12-03T13:00:00Z', { subject_key: 'campaign:10' }), at('2026-12-03T13:00:00Z', { subject_key: 'campaign:11' }), clear('2026-12-02T13:00:00Z', { subject_key: 'campaign:11' })];
+check('9k  cleared subjects: only where the clear is the newest row', [...ev.clearedSubjects(hist)].sort(), ['axon|campaign:9']);
+check('9l  a cleared subject has no age; the others keep theirs', [ev.agesBySubject(hist).has('axon|campaign:9'), ev.agesBySubject(hist).has('axon|campaign:10'), ev.agesBySubject(hist).get('axon|campaign:11').days], [false, true, 1]);
+const brief9 = ev.briefCandidates([b8(60, '2026-12-03T13:00:00Z'), b8(61, '2026-12-03T13:00:00Z', { subject_key: 'campaign:10', summary: 'Launch QA failed for Y' })], { ages: ev.agesBySubject(hist), cleared: ev.clearedSubjects(hist), now: DEC3 });
+check('9m  the brief drops what cleared', [brief9.length, brief9[0].title, brief9[0].dedupeKey], [1, 'AXON: Launch QA failed for Y', 'agents:axon:61']);
+check('9n  everything cleared: no brief item', ev.briefCandidates([b8(60, '2026-12-03T13:00:00Z')], { cleared: ev.clearedSubjects(hist), now: DEC3 }).length, 0);
+const brief9b = ev.briefCandidates([b8(62, '2026-12-03T13:00:00Z', { payload: withEvidence.payload })], { ages, now: DEC3 });
+check('9o  the brief line says the sent messages were clean', brief9b[0].snippet, 'Campaign X sends as another client (raised on 10 days since Nov 20, not acknowledged; 17 sent messages checked, all clean)');
+check('9p  no evidence text has an em dash', (ev.formatLive(withEvidence, age10) + brief9b[0].snippet).includes('\u2014'), false);
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nagent-events: all checks passed');
