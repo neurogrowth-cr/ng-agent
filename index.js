@@ -14170,10 +14170,11 @@ async function runStaleLeadDailySweep(_correlationId) {
     // Hot replies still unanswered (runHotReplyCheck). Its own try: a GHL hiccup
     // here must not cost Ron the unclaimed-lead list, and must not read as "none".
     let hotRows = [], hotError = null;
+    const hotUnreadable = [];
     if (hotReplyMode() !== 'off') {
-      try { hotRows = await getHotRepliesStillUnanswered(); } catch (err) { hotError = err.message; }
+      try { hotRows = await getHotRepliesStillUnanswered(Date.now(), hotUnreadable); } catch (err) { hotError = err.message; }
     }
-    if (!leads.length && !hotRows.length && !hotError) { console.log('Stale-lead daily sweep: nothing unclaimed, no hot replies waiting.'); return; }
+    if (!leads.length && !hotRows.length && !hotError && !hotUnreadable.length) { console.log('Stale-lead daily sweep: nothing unclaimed, no hot replies waiting.'); return; }
 
     const formatElapsed = (postedAt) => {
       const ms = Date.now() - new Date(postedAt).getTime();
@@ -14194,6 +14195,7 @@ async function runStaleLeadDailySweep(_correlationId) {
       lines.push('', '', dry + hotReplies.formatEodSection(hotRows, { now: Date.now() }));
     }
     if (hotError) lines.push('', '', `⚠️ Hot replies still unanswered could not be checked (${hotError}). This is not an all-clear.`);
+    if (hotUnreadable.length) lines.push('', formatUnreadableHotReplies(hotUnreadable));
     await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: lines.join('\n') });
     console.log(`Stale-lead daily sweep sent to Ron (${leads.length} unclaimed, ${hotRows.length} hot replies waiting${hotError ? ', hot check failed' : ''}).`);
   } catch (err) {
@@ -22535,24 +22537,47 @@ async function runHotReplyCheck(correlationId, { now = Date.now() } = {}) {
 
 // The 6 PM section: every hot ladder whose first poke went out in the last 24h
 // and is STILL unanswered right now (re-read live, never trusted from the keys).
-async function getHotRepliesStillUnanswered(now = Date.now()) {
+// `unreadable` collects the conversations GHL refused for good (deleted or
+// merged, lib/hotReplies.js isGoneConversationRead): they are left out and the
+// caller tells Ron. Before this, one such conversation threw and cost every
+// setter the whole digest. If every read was refused it still throws, so a
+// broken GHL is never an all-clear.
+async function getHotRepliesStillUnanswered(now = Date.now(), unreadable = []) {
   const { data, error } = await supabase.from('agent_knowledge').select('key, value')
     .like('key', `${HOT_REPLY_KEY}:poke1:%`)
     .gte('updated_at', new Date(now - 24 * 60 * 60 * 1000).toISOString())
     .limit(500);
   if (error) throw new Error(`hot reply history read failed: ${error.message}`);
   const rows = [];
+  let tried = 0;
+  const gone = [];
   for (const r of data || []) {
     const v = hotParse(r.value);
     if (!v || !v.conversationId) continue;
-    const analysis = hotReplies.analyzeThread(await ghlGetConversationMessages(v.conversationId), { isAutomatedBody: strikeIsAutomatedBody });
+    tried++;
+    let msgs;
+    try { msgs = await ghlGetConversationMessages(v.conversationId); }
+    catch (err) {
+      if (!hotReplies.isGoneConversationRead(err)) throw err;
+      gone.push({ contactName: v.contactName, ownerLabel: v.ownerLabel, error: err.message, link: v.contactId ? ghlContactLink(v.contactId) : null });
+      continue;
+    }
+    const analysis = hotReplies.analyzeThread(msgs, { isAutomatedBody: strikeIsAutomatedBody });
     if (!analysis || analysis.anchorId !== v.anchorId) continue; // answered since
     // ownerSlackId and link feed the setter digest (runSetterHotRepliesDigest);
     // Ron's sweep section ignores them. The label was written from the same roster.
     const ownerSetter = Object.values(HOT_REPLY_SETTERS).find(st => st.label === v.ownerLabel) || null;
     rows.push({ ownerLabel: v.ownerLabel, ownerSlackId: ownerSetter ? ownerSetter.slackId : null, contactName: v.contactName, channel: analysis.channel, quote: analysis.quote, anchorAt: analysis.anchorAt, link: v.contactId ? ghlContactLink(v.contactId) : null });
   }
+  if (gone.length && gone.length === tried) throw new Error(`GHL refused all ${tried} hot reply thread reads (${gone[0].error})`);
+  unreadable.push(...gone);
   return rows;
+}
+
+// One line per hot reply GHL would not read, for Ron (never for the setters).
+function formatUnreadableHotReplies(unreadable) {
+  return `⚠️ ${unreadable.length} hot repl${unreadable.length === 1 ? 'y' : 'ies'} could not be read from GHL (the conversation looks deleted or merged) and ${unreadable.length === 1 ? 'was' : 'were'} left out:\n`
+    + unreadable.map(u => `• ${u.contactName || 'Unknown'}${u.ownerLabel ? ` (${u.ownerLabel})` : ''}: ${u.error}${u.link ? ` <${u.link}|GHL>` : ''}`).join('\n');
 }
 
 // 6 PM CR, Monday to Friday: each setter gets ONE DM listing the hot replies
@@ -22571,13 +22596,17 @@ async function runSetterHotRepliesDigest(correlationId, { now = Date.now() } = {
   const mode = hotReplyMode();
   if (mode === 'off' || process.env.SETTER_HOT_DIGEST === 'off') { console.log('Setter hot replies digest: disabled.'); return { disabled: true }; }
   let rows;
-  try { rows = await getHotRepliesStillUnanswered(now); }
+  const unreadable = [];
+  try { rows = await getHotRepliesStillUnanswered(now, unreadable); }
   catch (err) {
     await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `⚠️ Setter hot replies digest could not read the hot replies (${err.message}). No setter was DMed; this is not an all-clear.` }).catch(e => console.error('setter digest: failure DM failed:', e.message));
     throw err;
   }
   const digests = hotReplies.formatSetterDigest(rows, { now });
-  const stats = { rows: rows.length, setters: digests.length, sent: 0, invalid: 0, mode };
+  const stats = { rows: rows.length, setters: digests.length, sent: 0, invalid: 0, unreadable: unreadable.length, mode };
+  if (unreadable.length) {
+    await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `Setter hot replies digest: ${formatUnreadableHotReplies(unreadable)}` }).catch(e => console.error('setter digest: unreadable DM failed:', e.message));
+  }
   for (const d of digests) {
     const problem = hotReplies.validateSetterDigest(d.text);
     if (problem) {
@@ -22589,8 +22618,8 @@ async function runSetterHotRepliesDigest(correlationId, { now = Date.now() } = {
     else await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `[DRY RUN] setter hot replies digest, would DM <@${d.slackId}>:\n${d.text}` });
     stats.sent++;
   }
-  console.log(`Setter hot replies digest (${mode}): ${rows.length} hot replies waiting, ${digests.length} setter(s), ${stats.sent} DM(s) sent${stats.invalid ? `, ${stats.invalid} failed contract` : ''}.`);
-  await logActivity({ event_type: 'report', event_source: 'cron', action: 'runSetterHotRepliesDigest', status: stats.invalid ? 'degraded' : 'ok', output: stats, correlation_id: correlationId });
+  console.log(`Setter hot replies digest (${mode}): ${rows.length} hot replies waiting, ${digests.length} setter(s), ${stats.sent} DM(s) sent${stats.invalid ? `, ${stats.invalid} failed contract` : ''}${unreadable.length ? `, ${unreadable.length} unreadable` : ''}.`);
+  await logActivity({ event_type: 'report', event_source: 'cron', action: 'runSetterHotRepliesDigest', status: stats.invalid || unreadable.length ? 'degraded' : 'ok', output: stats, correlation_id: correlationId });
   return stats;
 }
 cron.schedule('0 18 * * 1-5', wrapCronJob('runSetterHotRepliesDigest', async (c) => { await runSetterHotRepliesDigest(c); }), { timezone: 'America/Costa_Rica' });

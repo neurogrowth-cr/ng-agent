@@ -224,5 +224,13 @@ check('10h a placeholder value fails even with the structure intact', hr.validat
   check('11d isFailedSend', [hr.isFailedSend(failedOut), hr.isFailedSend(okOut), hr.isFailedSend({ status: 'FAILED' })], [true, false, true]);
 }
 
+// ── 12. one dead conversation never sinks the 6 PM digest ─────────────────────
+{
+  const e = (m) => new Error(m);
+  check('12a gone reads', ['GHL messages fetch 400', 'GHL messages fetch 404', 'GHL messages fetch 410', 'GHL messages fetch 422'].map(m => hr.isGoneConversationRead(e(m))), [true, true, true, true]);
+  check('12b GHL unwell still fails', ['GHL messages fetch 429', 'GHL messages fetch 500', 'GHL messages fetch 401', 'fetch failed', 'GHL 400 on conversations/search', ''].map(m => hr.isGoneConversationRead(e(m))), [false, false, false, false, false, false]);
+  check('12c no error', [hr.isGoneConversationRead(null), hr.isGoneConversationRead(undefined)], [false, false]);
+}
+
 if (failures) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
 console.log('\nall hot reply checks passed');
