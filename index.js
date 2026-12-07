@@ -6420,10 +6420,18 @@ async function runNightlyLearning(correlationId) {
 
     if (!digest) return;
     const todayStr = new Date().toLocaleDateString('en-US', { timeZone: 'America/Costa_Rica', weekday:'long', month:'long', day:'numeric' });
-    const learningPrompt = `You are the NeuroGrowth PM agent. Today is ${todayStr}. The current year is 2026.\n\nBelow is today's activity from key Slack channels and the portal. Extract and summarize operational intelligence.\n\nFormat EVERY insight as exactly: CATEGORY | KEY | VALUE\n\nRules:\n- CATEGORY must be exactly one of these words with no other characters: client, team, process, decision, alert, intel, confidential\n- Any company financial, banking, or billing information — bank balances, failed or successful payments, invoices, subscription/billing status, cash or revenue figures from emails — MUST use CATEGORY confidential. Confidential entries are delivered privately to Ron and are never shown to the team.\n- Do NOT use markdown in CATEGORY. No asterisks, no backticks, no bold, no formatting. Just the plain word.\n- KEY should be a short descriptive identifier (client name, issue name, topic)\n- VALUE should be a single clear sentence or short paragraph, max 150 words\n- Only extract meaningful operational intelligence — skip small talk, greetings, and noise\n\nWhat to capture:\n1. Client status changes — who moved forward, who is blocked, who launched, who needs attention\n2. Wins and completions — what the team shipped or finished today\n3. Open action items that were raised but not resolved\n4. Team decisions made today\n5. Recurring patterns or blockers appearing across multiple clients\n6. Anything that should be flagged as an alert for tomorrow\n7. Email threads — any client or prospect communication that signals urgency, dissatisfaction, or opportunity\n8. Calendar events tomorrow — any sales calls, client check-ins, or deadlines Max should be aware of for morning briefing\n9. REVI section — sales-call quality patterns worth remembering: recurring objections across prospects, per-closer score trends, notable won/lost outcomes (save as team or intel). Leadership initiative movements: anything marked done/dropped is a decision; anything rediscussed_no_action repeatedly is an alert (initiative stalling)\n10. AUTO STRIKE MOVER section — only capture anomalies: zero sweeps ran (alert — cron may be dead), or unusually high move volume (intel). Do NOT judge failure levels yourself: the section states its own verdict. If it says "⚠️ FAILURE SPIKE", raise an alert quoting that line verbatim. If it says failures are within normal limits, or that it is warming up, say NOTHING about failures. A routine day (sweeps ran, few or no moves, failures within limits) needs NO entry\n\n${capText(digest, 45000)}`;
+    const learningPrompt = `You are the NeuroGrowth PM agent. Today is ${todayStr}. The current year is 2026.\n\nBelow is today's activity from key Slack channels and the portal. Extract and summarize operational intelligence.\n\nFormat EVERY insight as exactly: CATEGORY | KEY | VALUE\n\nRules:\n- CATEGORY must be exactly one of these words with no other characters: client, team, process, decision, alert, intel, confidential\n- Any company financial, banking, or billing information — bank balances, failed or successful payments, invoices, subscription/billing status, cash or revenue figures from emails — MUST use CATEGORY confidential. Confidential entries are delivered privately to Ron and are never shown to the team.\n- Do NOT use markdown in CATEGORY. No asterisks, no backticks, no bold, no formatting. Just the plain word.\n- KEY should be a short descriptive identifier (client name, issue name, topic)\n- VALUE should be a single clear sentence or short paragraph, max 150 words\n- Only extract meaningful operational intelligence — skip small talk, greetings, and noise\n\nWhat to capture:\n1. Client status changes — who moved forward, who is blocked, who launched, who needs attention\n2. Wins and completions — what the team shipped or finished today\n3. Open action items that were raised but not resolved\n4. Team decisions made today\n5. Recurring patterns or blockers appearing across multiple clients\n6. Anything that should be flagged as an alert for tomorrow\n7. Email threads — any client or prospect communication that signals urgency, dissatisfaction, or opportunity\n8. Calendar events tomorrow — any sales calls, client check-ins, or deadlines Max should be aware of for morning briefing\n9. REVI section — sales-call quality patterns worth remembering: recurring objections across prospects, per-closer score trends, notable won/lost outcomes (save as team or intel). Leadership initiative movements: anything marked done/dropped is a decision; anything rediscussed_no_action repeatedly is an alert (initiative stalling)\n10. AUTO STRIKE MOVER section — only capture anomalies: zero sweeps ran (alert — cron may be dead), or unusually high move volume (intel). Do NOT judge failure levels yourself: the section states its own verdict. If it says "⚠️ FAILURE SPIKE", raise an alert quoting that line verbatim. If it says failures are within normal limits, or that it is warming up, say NOTHING about failures. A routine day (sweeps ran, few or no moves, failures within limits) needs NO entry\n11. GMAIL section, both inboxes (Ron's and contact@, the team inbox where most tool and vendor billing lands) — every charge, receipt, invoice, renewal, failed or declined payment, price change, trial ending or card problem from a tool, vendor, bank or payment processor gets its own line with CATEGORY confidential: KEY is the vendor or tool, VALUE says the amount and currency if shown, the date, which inbox, and what Ron must do (nothing, pay, update the card, cancel). Write these lines FIRST, before every other category, so they are never cut off\n\n${capText(digest, 45000)}`;
     const tNightly = Date.now();
-    const response = await anthropic.messages.create({ model: MODEL_AGENT, thinking: THINKING_OFF, max_tokens: 1024, messages: [{ role: 'user', content: learningPrompt }] });
+    // 3000, not 1024: from at least 2026-11-26 every run ended at exactly 1024
+    // output tokens, so the answer was cut short and the lines at the end (the
+    // confidential billing lines among them) never arrived. A cut is now logged.
+    const response = await anthropic.messages.create({ model: MODEL_AGENT, thinking: THINKING_OFF, max_tokens: 3000, messages: [{ role: 'user', content: learningPrompt }] });
     logLlmFromAnthropicResponse(response, Date.now() - tNightly, correlationId, 'nightly_learning');
+    const nightlyCut = response.stop_reason === 'max_tokens';
+    if (nightlyCut) {
+      console.warn('Nightly learning: extraction hit max_tokens, the last lines were lost.');
+      logActivity({ event_type: 'alert', event_source: 'cron', action: 'nightly_learning_cut', status: 'degraded', correlation_id: correlationId });
+    }
     const text  = response.content.filter(b => b.type === 'text').map(b => b.text).join('\n');
     const lines = text.split('\n').filter(l => l.includes('|'));
     let saved = 0;
@@ -6484,7 +6492,7 @@ async function runNightlyLearning(correlationId) {
     }
 
     console.log(`Nightly learning complete. ${saved} knowledge entries saved, ${ronOnlyEntries.length} confidential (Ron-only).`);
-    await postToSlack(AGENT_CHANNEL, `🧠 *Nightly learning complete* — ${new Date().toLocaleDateString('en-US', {weekday:'long', month:'long', day:'numeric', timeZone:'America/Costa_Rica'})}\nSources scanned: 5 Slack channels + Gmail (Ron + contact@) + Calendar + REVI + strike mover | Knowledge entries saved: ${saved}${strikeSlackLine}${learnedBlock}`);
+    await postToSlack(AGENT_CHANNEL, `🧠 *Nightly learning complete* — ${new Date().toLocaleDateString('en-US', {weekday:'long', month:'long', day:'numeric', timeZone:'America/Costa_Rica'})}\nSources scanned: 5 Slack channels + Gmail (Ron + contact@) + Calendar + REVI + strike mover | Knowledge entries saved: ${saved}${nightlyCut ? '\n⚠️ The extraction was cut short at its token limit; the last entries were lost.' : ''}${strikeSlackLine}${learnedBlock}`);
 
     // Confidential (financial/billing) findings go to Ron's DM only.
     if (ronOnlyEntries.length) {
@@ -20446,8 +20454,25 @@ async function runAgentEventsShadowDigest() {
 }
 
 cron.schedule('*/5 * * * *', wrapCronJob('pollAgentEvents', async () => { await pollAgentEvents(); }), { timezone: 'America/Costa_Rica' });
+// Weekly silent-agent check (spec section 8, Ron 2026-12-07). Monday 09:10 CR:
+// an agent that reported last week and not once this week is named in
+// #ng-pm-agent. Quiet when nothing went silent. Off with the bus (mode off).
+async function runSilentAgentsCheck() {
+  if (agentEvents.eventsMode() === 'off') return;
+  const since = new Date(Date.now() - 14 * 86400e3).toISOString();
+  const { data, error } = await supabase.from('agent_events')
+    .select('source, created_at').gte('created_at', since).limit(5000);
+  if (error) throw new Error(`agent_events silent check read: ${error.message}`);
+  const silent = agentEvents.silentAgents(data || [], new Date());
+  const text = agentEvents.formatSilentAgents(silent);
+  logActivity({ event_type: 'agent_event', event_source: 'cron', action: 'silent_agents_check', status: silent.length ? 'gap' : 'ok',
+    output: { silent: silent.map((s) => s.source), rows: (data || []).length } });
+  if (text) await postToSlack(AGENT_EVENTS_CHANNEL, text);
+}
+
 cron.schedule('0 18 * * *', wrapCronJob('runAgentEventsShadowDigest', async () => { await runAgentEventsShadowDigest(); }), { timezone: 'America/Costa_Rica' });
-console.log(`Registered static crons: agent events poll (*/5 * * * *) + shadow digest (0 18 * * * CR), mode ${agentEvents.eventsMode()}`);
+cron.schedule('10 9 * * 1', wrapCronJob('runSilentAgentsCheck', async () => { await runSilentAgentsCheck(); }), { timezone: 'America/Costa_Rica' });
+console.log(`Registered static crons: agent events poll (*/5 * * * *) + shadow digest (0 18 * * * CR) + silent agents (Mon 09:10 CR), mode ${agentEvents.eventsMode()}`);
 
 // Kai escalations report. Recipe: ~/automations/ops/recipes/kai-escalations-digest.md
 // The queue Kai hands to humans had no owner (365 escalations and 118 drafts
@@ -25411,6 +25436,7 @@ const STATIC_CRON_SCHEDULES = {
   checkKaiHealth:              '*/15 * * * *',
   pollAgentEvents:             '*/5 * * * *',
   runAgentEventsShadowDigest:  '0 18 * * *',
+  runSilentAgentsCheck:        '10 9 * * 1',
   runClientAttentionAlerts:     '*/30 7-19 * * 1-5',
   runReelsWeekly:               '0 8 * * 1',
   runReelsDailyBrief:           '40 7 * * *',

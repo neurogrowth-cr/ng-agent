@@ -184,5 +184,20 @@ const brief9b = ev.briefCandidates([b8(62, '2026-12-03T13:00:00Z', { payload: wi
 check('9o  the brief line says the sent messages were clean', brief9b[0].snippet, 'Campaign X sends as another client (raised on 10 days since Nov 20, not acknowledged; 17 sent messages checked, all clean)');
 check('9p  no evidence text has an em dash', (ev.formatLive(withEvidence, age10) + brief9b[0].snippet).includes('\u2014'), false);
 
+// ── 8. Silent agents (spec section 8)
+const ago = (d) => new Date(NOW.getTime() - d * 24 * 3600 * 1000).toISOString();
+const sil = ev.silentAgents([
+  { source: 'axon', created_at: ago(9) }, { source: 'axon', created_at: ago(10) },
+  { source: 'revi', created_at: ago(9) }, { source: 'revi', created_at: ago(2) },
+  { source: 'kai', created_at: ago(1) },
+  { source: 'max', created_at: ago(9) },
+], NOW);
+check('8a  quiet this week after reporting last week', sil, [{ source: 'axon', before: 2 }]);
+check('8b  nothing quiet, no post', ev.formatSilentAgents([]), null);
+const silText = ev.formatSilentAgents(sil);
+check('8c  post names the agent and its heartbeat', /AXON: 2 reports last week, 0 this week/.test(silText) && /axon\.engine_heartbeat/.test(silText), true);
+check('8d  no em dash', silText.includes('\u2014'), false);
+check('8e  older than two weeks is ignored', ev.silentAgents([{ source: 'axon', created_at: ago(20) }], NOW), []);
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nagent-events: all checks passed');
