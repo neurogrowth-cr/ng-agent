@@ -134,6 +134,22 @@ const portalPg = process.env.PORTAL_READONLY_DATABASE_URL
     })
   : null;
 
+// The team's copy of the portal (Ron, 2026-12-07: the whole team gets free SQL,
+// but not finances and not keys). Role ask_readonly reads only schema `ask`, the
+// dash's mirror of `public` minus finance tables and columns and every key,
+// secret, token and login; read only, 8 s statement timeout, set in the
+// database. Same URL as the dash's Preguntar (shared pooler, IPv4). Who reads
+// which pool: lib/portalAccess.js.
+const portalAccess = require('./lib/portalAccess');
+const teamPortalPg = process.env.ASK_READONLY_DATABASE_URL
+  ? new Pool({
+      connectionString: process.env.ASK_READONLY_DATABASE_URL,
+      ssl: { rejectUnauthorized: false },
+      max: 3,
+      idleTimeoutMillis: 30_000,
+    })
+  : null;
+
 // Write-scoped portal connection (role max_outcome_writer: INSERT on
 // revops_sales_outcomes + UPDATE(status) on revops_prospects, nothing else).
 // Separate from portalPg so a bug in any read path can never gain write access.
@@ -243,6 +259,7 @@ const SYSTEM_PROMPT_BASE = `CRITICAL OPERATING RULES — NEVER VIOLATE THESE:
 5. When asked to reply or post in a Slack channel, always use draft_channel_post to prepare the message. The draft goes to the person who asked (or escalates to Ron — see escalation criteria in the team-tier section). Never post directly to a channel unless triggered from within that channel.
 
 6. Portal data lookups — applies to EVERY user, not just Ron. When asked for a portal data field the pre-built tools don't cover (client emails, LinkedIn handles, activation call dates, any ad-hoc lookup), do NOT guess table names and do NOT say you lack access. Check the PORTAL DATA MAP below first — if the field has a recipe there, go straight to query_portal_db with it. Otherwise call search_portal_schema, pick the best-matching table from the grouped result, then call query_portal_db with a SELECT statement. HARD RULE: NEVER claim a field or piece of data "doesn't exist", "isn't stored", or "isn't available" until you have (a) consulted the data map, (b) run search_portal_schema, AND (c) attempted at least one query_portal_db SELECT against the most plausible table. An empty schema search proves nothing — business concepts stored as row values (template titles, step names, statuses) only surface by querying the table. Only fall back to list_portal_tables if all of the above return nothing.
+   For everyone except Ron (Ron, 2026-12-07), these four tools read the team's copy of the portal: the same table and column names, minus finances (payments, revenue, deal values, prices, Stripe, closer money scorecards) and every key, secret, token and login. Tables left out include customer_onboarding, payment_links, billing_subscriptions, pricing_tiers, catalog_rungs, the reservation tables, iclosed_webhook_deliveries and ghl_webhook_deliveries; for intake answers use flywheel_ai_onboarding. When a query says a table or column does not exist for them, say it is not available to them and that Ron can look. Never guess a value, never call it missing data, and never try to get it another way.
 
 ---
 
@@ -3631,34 +3648,50 @@ function ensurePortalPg() {
   return null;
 }
 
-async function listPortalTables() {
-  const err = ensurePortalPg(); if (err) return err;
+// target: portalAccess.FULL (Ron, Max's own jobs) reads `public` as
+// max_readonly; portalAccess.TEAM (everyone else) reads the copy in `ask`.
+function portalPoolFor(target) {
+  if (target === portalAccess.TEAM) {
+    if (!teamPortalPg) return { error: "The team's read-only copy of the portal is not connected yet (ASK_READONLY_DATABASE_URL is not set on Max). Tell the person Ron can run this lookup, or use the pre-built tools." };
+    return { pool: teamPortalPg, schema: portalAccess.schemaFor(target) };
+  }
+  if (!portalPg) return { error: 'Portal read-only DB not configured. Set PORTAL_READONLY_DATABASE_URL in .env.' };
+  return { pool: portalPg, schema: portalAccess.schemaFor(target) };
+}
+
+function portalQueryError(prefix, e, target) {
+  const hint = target === portalAccess.TEAM && portalAccess.isMissingObjectError(e) ? `\n${portalAccess.TEAM_MISSING_HINT}` : '';
+  return `${prefix}${e.message}${hint}`;
+}
+
+async function listPortalTables(target = portalAccess.FULL) {
+  const { pool, schema, error } = portalPoolFor(target); if (error) return error;
   try {
-    const { rows } = await portalPg.query(`
+    const { rows } = await pool.query(`
       SELECT table_name, table_type
       FROM information_schema.tables
-      WHERE table_schema = 'public'
-      ORDER BY table_name`);
-    if (!rows.length) return 'No tables found in public schema.';
-    return rows.map(r => `${r.table_name} (${r.table_type === 'VIEW' ? 'view' : 'table'})`).join('\n');
+      WHERE table_schema = $1
+      ORDER BY table_name`, [schema]);
+    if (!rows.length) return 'No tables found in the portal schema.';
+    return rows.map(r => `${r.table_name} (${r.table_type === 'VIEW' && schema === 'public' ? 'view' : 'table'})`).join('\n');
   } catch (e) {
-    return `list_portal_tables error: ${e.message}`;
+    return portalQueryError('list_portal_tables error: ', e, target);
   }
 }
 
-async function searchPortalSchema(keywords) {
-  const err = ensurePortalPg(); if (err) return err;
+async function searchPortalSchema(keywords, target = portalAccess.FULL) {
+  const { pool, schema, error } = portalPoolFor(target); if (error) return error;
   const tokens = (keywords || '').toLowerCase().split(/\s+/).filter(Boolean);
   if (!tokens.length) return 'Provide at least one keyword.';
   try {
-    const likeClauses = tokens.map((_, i) => `(lower(table_name) LIKE $${i+1} OR lower(column_name) LIKE $${i+1})`).join(' OR ');
-    const params = tokens.map(t => `%${t}%`);
+    const likeClauses = tokens.map((_, i) => `(lower(table_name) LIKE $${i+2} OR lower(column_name) LIKE $${i+2})`).join(' OR ');
+    const params = [schema, ...tokens.map(t => `%${t}%`)];
     const sql = `
       SELECT table_name, column_name, data_type
       FROM information_schema.columns
-      WHERE table_schema = 'public' AND (${likeClauses})
+      WHERE table_schema = $1 AND (${likeClauses})
       ORDER BY table_name, ordinal_position`;
-    const { rows } = await portalPg.query(sql, params);
+    const { rows } = await pool.query(sql, params);
     if (!rows.length) return `No tables or columns matched: ${keywords}`;
     const byTable = {};
     for (const r of rows) (byTable[r.table_name] ||= []).push(`${r.column_name} (${r.data_type})`);
@@ -3666,40 +3699,46 @@ async function searchPortalSchema(keywords) {
       .map(([t, cols]) => `${t}\n  - ${cols.join('\n  - ')}`)
       .join('\n\n');
   } catch (e) {
-    return `search_portal_schema error: ${e.message}`;
+    return portalQueryError('search_portal_schema error: ', e, target);
   }
 }
 
-async function describePortalTable(tableName) {
-  const err = ensurePortalPg(); if (err) return err;
+async function describePortalTable(tableName, target = portalAccess.FULL) {
+  const { pool, schema, error } = portalPoolFor(target); if (error) return error;
   if (!tableName) return 'tableName is required.';
+  const name = String(tableName).replace(/^"?public"?\./i, '');
   try {
-    const { rows } = await portalPg.query(`
+    const { rows } = await pool.query(`
       SELECT column_name, data_type, is_nullable
       FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = $1
-      ORDER BY ordinal_position`, [tableName]);
-    if (!rows.length) return `No columns found for ${tableName} (table may not exist or no read access).`;
+      WHERE table_schema = $1 AND table_name = $2
+      ORDER BY ordinal_position`, [schema, name]);
+    if (!rows.length) {
+      const teamNote = target === portalAccess.TEAM ? ` ${portalAccess.TEAM_MISSING_HINT}` : '';
+      return `No columns found for ${name} (table may not exist or no read access).${teamNote}`;
+    }
     return rows.map(r => `${r.column_name}  ${r.data_type}${r.is_nullable === 'NO' ? ' NOT NULL' : ''}`).join('\n');
   } catch (e) {
-    return `describe_portal_table error: ${e.message}`;
+    return portalQueryError('describe_portal_table error: ', e, target);
   }
 }
 
-async function queryPortalDb(sqlText) {
-  const err = ensurePortalPg(); if (err) return err;
+async function queryPortalDb(sqlText, target = portalAccess.FULL) {
+  const { pool, error } = portalPoolFor(target); if (error) return error;
   if (!sqlText || typeof sqlText !== 'string') return 'ERROR: sql is required.';
-  const cleaned = sqlText.trim().replace(/;+\s*$/, '');
+  let cleaned = sqlText.trim().replace(/;+\s*$/, '');
   if (!/^(select|with)\s/i.test(cleaned)) return 'ERROR: only SELECT / WITH queries are allowed.';
   if (/;/.test(cleaned)) return 'ERROR: multiple statements are not allowed.';
+  // The team's copy has the same table names in schema `ask`.
+  if (target === portalAccess.TEAM) cleaned = portalAccess.stripPublicQualifier(cleaned);
   try {
     const wrapped = `SELECT * FROM (${cleaned}) _sub LIMIT ${PORTAL_SQL_MAX_ROWS}`;
-    const { rows, rowCount } = await portalPg.query(wrapped);
+    const { rows, rowCount } = await pool.query(wrapped);
     if (!rowCount) return 'Query returned 0 rows.';
     const truncated = rowCount >= PORTAL_SQL_MAX_ROWS ? `\n(capped at ${PORTAL_SQL_MAX_ROWS} rows)` : '';
     return JSON.stringify(rows, null, 2) + truncated;
   } catch (e) {
-    return `Query error: ${e.message}`;
+    return portalQueryError('Query error: ', e, target);
   }
 }
 
@@ -8702,10 +8741,10 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
         else if (toolUse.name === 'get_client_status')      result = await getClientStatus(toolUse.input.clientName || null);
         else if (toolUse.name === 'get_portal_alerts')      result = await getPortalAlerts();
         else if (toolUse.name === 'get_phase0_clients')     result = await getPhase0Clients();
-        else if (toolUse.name === 'search_portal_schema')   result = await searchPortalSchema(toolUse.input.keywords);
-        else if (toolUse.name === 'list_portal_tables')     result = await listPortalTables();
-        else if (toolUse.name === 'describe_portal_table')  result = await describePortalTable(toolUse.input.tableName);
-        else if (toolUse.name === 'query_portal_db')        result = await queryPortalDb(toolUse.input.sql);
+        else if (toolUse.name === 'search_portal_schema')   result = await searchPortalSchema(toolUse.input.keywords, portalAccess.portalTargetFor(userId, RON_SLACK_ID));
+        else if (toolUse.name === 'list_portal_tables')     result = await listPortalTables(portalAccess.portalTargetFor(userId, RON_SLACK_ID));
+        else if (toolUse.name === 'describe_portal_table')  result = await describePortalTable(toolUse.input.tableName, portalAccess.portalTargetFor(userId, RON_SLACK_ID));
+        else if (toolUse.name === 'query_portal_db')        result = await queryPortalDb(toolUse.input.sql, portalAccess.portalTargetFor(userId, RON_SLACK_ID));
         else if (toolUse.name === 'create_slack_reminder')  result = await createSlackReminder(toolUse.input.target, toolUse.input.message, toolUse.input.postAt);
         else if (toolUse.name === 'add_calendar_attendees') result = await addCalendarAttendees(toolUse.input.eventId, toolUse.input.attendees);
         else if (toolUse.name === 'create_calendar_event')  result = await createCalendarEvent(toolUse.input.summary, toolUse.input.startISO, toolUse.input.endISO, toolUse.input.attendees || [], toolUse.input.description || '', toolUse.input.location || '');
