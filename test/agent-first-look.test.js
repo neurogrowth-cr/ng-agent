@@ -128,5 +128,12 @@ const dashed = afl.formatVerdictLine({ evt, age: open[0].age, verdict: { ...good
 check('8j  the verdict line carries no em or en dash', [dashed.includes('\u2014') || dashed.includes('\u2013'), dashed.includes('Usage is up, no limit was hit, nothing to do.')], [false, true]);
 check('8k  safeLine turns a dash into a comma', require('../lib/alertFirstLook').safeLine('a \u2014 b\u2013c, \u2014 d'), 'a, b, c, d');
 
+// ── 9. Live: agent verdicts go to #ng-pm-agent (Ron, 2026-12-07)
+const lines9 = afl.channelLines({ items: [item, { ...item, verdict: { verdict: 'still_true', reason: 'Real.', evidence: [DETAIL], next_step: 'Fix the copy in Prosp.' } }], backlog: [{ title: 'X' }] });
+check('9a  one line per verdict, still true first, then the backlog row', [lines9.length, lines9[0].startsWith('Alert first look: *Still true* · AXON'), lines9[1].startsWith('Alert first look: *False alarm* · AXON'), lines9[2]], [3, true, true, "Alert first look: *Added to Max's backlog*: X"]);
+check('9b  nothing to post, no lines', afl.channelLines({}), []);
+check('9c  no mention and no em dash in a channel line', lines9.some((l) => /<@|<!/.test(l) || l.includes('\u2014')), false);
+check('9d  live: lines to the agent channel, the DM only for what got no verdict', [/if \(live\) \{\s*for \(const line of agentFirstLook\.channelLines\(\{ items, backlog \}\)\) \{\s*await postToSlack\(AGENT_EVENTS_CHANNEL, line\)/.test(index), index.includes('const dm = live ? agentFirstLook.formatRunDm({ failed, dry: false }) : agentFirstLook.formatRunDm({ items, failed, backlog, dry: true });')], [true, true]);
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nagent-first-look: all checks passed');

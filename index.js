@@ -20020,7 +20020,8 @@ cron.schedule('40 19 * * 1-5', wrapCronJob('runAlertFirstLookDivergence', async 
 // from the event, its payload and at most 3 read-only portal queries. Pure
 // half in lib/agentFirstLook.js. Same switches as part 3:
 // ALERT_FIRST_LOOK_MODE (dry_run: one DM to Ron per run with verdicts; live:
-// the same DM untagged, and the brief line carries the verdict) and
+// one line per verdict in #ng-pm-agent, Ron's DM only for what got no verdict,
+// and the brief line carries the verdict) and
 // ALERT_FIRST_LOOK_DISABLED. A false alarm whose signature (an agent check,
 // or a vendor's alert subject) was a false alarm twice in 30 days becomes a
 // max_backlog row (check_broken) in live, and a "would add" line in dry run.
@@ -20112,7 +20113,16 @@ async function runAgentFirstLook(correlationId) {
     }
   }
   const backlog = await aflBacklogRepeats(fresh, live, correlationId, now);
-  const dm = agentFirstLook.formatRunDm({ items, failed, backlog, dry: !live });
+  // Live (Ron, 2026-12-07: "can this go on the pm agent channel?"): each
+  // verdict and each backlog row is one line in #ng-pm-agent, where Max's
+  // agent errors already go; Ron's DM keeps only what got no verdict. Dry run:
+  // everything in one DM to Ron, as before.
+  if (live) {
+    for (const line of agentFirstLook.channelLines({ items, backlog })) {
+      await postToSlack(AGENT_EVENTS_CHANNEL, line).catch((e) => console.error('[agent-first-look] channel post failed:', e.message));
+    }
+  }
+  const dm = live ? agentFirstLook.formatRunDm({ failed, dry: false }) : agentFirstLook.formatRunDm({ items, failed, backlog, dry: true });
   if (dm) await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: dm, unfurl_links: false, unfurl_media: false })
     .catch((e) => console.error('[agent-first-look] DM failed:', e.message));
   console.log(`[agent-first-look] ${live ? 'live' : 'dry run'}: ${open.length} open, ${todo.length} to look at, ${items.length} verdicts, ${failed.length} failed the contract, ${backlog.length} repeat false alarm(s)`);
