@@ -18719,11 +18719,13 @@ function handlePortalRequest(req, res) {
     if (portalRequestSeen.has(request.id)) return json(200, { ok: true, duplicate: true });
     portalRequestSeen.add(request.id);
     const live = request.mode === 'live';
-    const text = portalRequestLib.formatRequest(request, { mention: live ? `<!subteam^${PORTAL_REQUEST_USERGROUP}|@fulfillment>` : '' });
+    // A campaign paused or resumed from the dash tags @fulfillment only when the client paused it (lib/portalRequest.js).
+    const tags = portalRequestLib.mentionsTeam(request);
+    const text = portalRequestLib.formatRequest(request, { mention: live && tags ? `<!subteam^${PORTAL_REQUEST_USERGROUP}|@fulfillment>` : '' });
     try {
       const posted = live
         ? await slack.client.chat.postMessage({ channel: PORTAL_REQUEST_CHANNEL, text, unfurl_links: false })
-        : await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `[DRY RUN → ${PORTAL_REQUEST_CHANNEL}, tags @fulfillment]\n${text}`, unfurl_links: false });
+        : await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `[DRY RUN → ${PORTAL_REQUEST_CHANNEL}${tags ? ', tags @fulfillment' : ''}]\n${text}`, unfurl_links: false });
       console.log(`[portal-request] posted ${request.id} (${request.mode})`);
       logActivity({ event_type: 'alert', event_source: 'webhook', action: `portalRequest:${request.kind}`, status: 'success' });
       return json(200, { ok: true, posted: true, mode: request.mode, channel: posted?.channel || null, ts: posted?.ts || null });
