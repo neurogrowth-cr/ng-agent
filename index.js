@@ -13,6 +13,7 @@ const sequenceReplies = require('./lib/sequenceReplies');
 const openDealDrafts = require('./lib/openDealDrafts');
 const triageFicha = require('./lib/triageFicha');
 const maxBacklog = require('./lib/maxBacklog');
+const sendClaim = require('./lib/sendClaim');
 const reportLesson = require('./lib/reportLesson');
 const { App } = require('@slack/bolt');
 const http = require('http');
@@ -8611,6 +8612,9 @@ async function callClaude(messages, retries = 3, userId = null, correlationId = 
   const correlation_id = correlationId != null && correlationId !== undefined ? correlationId : newCorrelationId();
   const loopModel = opts.model || MODEL_AGENT;
   const loopSite = opts.callSite || 'agent_loop';
+  // A person's DM, mention or channel message (not a report, triage or verdict):
+  // the turns the send-claim guard watches (lib/sendClaim.js).
+  const interactive = Boolean(userId) && !opts.finalTool && !opts.onlyTools;
   // Learned lessons ride every interactive prompt (fetched once, not per retry).
   // Scheduled reports inject their own scoped lessons via getReportLessons.
   let lessonBlock = '';
@@ -8648,7 +8652,7 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
       const staticSystem = injectOfferCatalog((userId ? buildRoleSystemPrompt(userId) : SYSTEM_PROMPT) + emailProxyGuidance);
       const fullSystemPrompt = [
         { type: 'text', text: staticSystem, cache_control: { type: 'ephemeral', ttl: '1h' } },
-        { type: 'text', text: timeContext + lessonBlock + (opts.systemAppend || '') },
+        { type: 'text', text: timeContext + lessonBlock + (interactive ? sendClaim.HONESTY_RULE : '') + (opts.systemAppend || '') },
       ];
 
       const TOOLS = ALL_TOOLS
@@ -8767,6 +8771,7 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
       // realistic chain exceeds the old cap of 5.
       const MAX_TOOL_ROUNDS = 7;
       let currentMessages = [...messages];
+      const toolsRun = [];   // tools that ran without error this turn (send-claim guard)
 
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
         if (response.stop_reason !== 'tool_use') break;
@@ -8807,6 +8812,7 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
               title: `${op || toolUse.name} bloqueada por regla`, summary: resultSummary.slice(1, 300),
               requested_by: userId || null, correlation_id, times: [new Date().toISOString()] });
           }
+          if (!errored && !/^"(BLOCKED|Error|Reminder error)/.test(resultSummary)) toolsRun.push(toolUse.name);
           logActivity({
             event_type: 'tool_call',
             event_source: 'internal',
@@ -8894,6 +8900,21 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
         console.error(`callClaude (${loopSite}, ${loopModel}): response stopped on max_tokens, text ${hasText ? 'truncated' : 'EMPTY'}.`);
       }
       const responseText = response.content.filter(b => b.type === 'text').map(b => b.text).join('\n');
+      // A reply that says Max sent something must come from a tool that sent
+      // it (2026-12-07: "Enviado a Gerald" with no tool run; Gerald got nothing).
+      if (interactive && responseText) {
+        const g = sendClaim.guardSendClaim(responseText, toolsRun);
+        if (g.blocked) {
+          console.error(`[send-claim] blocked a send claim with no sending tool (${loopSite}): "${String(g.claim).slice(0, 80)}"`);
+          logActivity({ event_type: 'guard', event_source: 'internal', action: 'send_claim_blocked', status: 'blocked',
+            output: { claim: String(g.claim).slice(0, 200), tools_run: toolsRun, call_site: loopSite }, correlation_id });
+          recordBacklogItem({ kind: 'capability_gap', slug: maxBacklog.slugify('capability_gap', 'send-claim-without-tool'),
+            title: 'Dije que envié algo sin que ninguna herramienta lo enviara',
+            summary: `Frase: "${String(g.claim).slice(0, 120)}". Herramientas usadas: ${toolsRun.join(', ') || 'ninguna'}.`,
+            requested_by: userId || null, correlation_id, times: [new Date().toISOString()] });
+          return g.text;
+        }
+      }
       return responseText || null;
 
     } catch (err) {
