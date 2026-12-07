@@ -150,5 +150,43 @@ check('5l  reactions: overdue adds the clock', pr.updateReactions('overdue'), { 
 check('5m  no em dash in the new texts',
   [pr.formatUpdate(upd, { threaded: false }), pr.formatUpdate(late, { threaded: false })].some((x) => /\u2014/.test(x)), false);
 
+// ── 6. Campaign paused or resumed from the dash (Ron, 2026-12-07)
+const PAUSED = {
+  id: 'campaign_paused:c1:1765100000000',
+  kind: 'campaign_paused',
+  clientName: 'Buena Vista',
+  label: 'CEO y COO logísticos',
+  priority: null,
+  excerpt: 'BUENA VISTA | LOGISTIC | COO-CEO',
+  adminUrl: 'https://dash.neurogrowth.io/admin/crm',
+  by: 'client',
+  mode: 'live',
+};
+check('6a  a client pause is accepted', pr.checkRequest(PAUSED).ok, true);
+check('6b  a pause without "by" is refused', pr.checkRequest({ ...PAUSED, by: undefined }).ok, false);
+check('6c  "by" must be client or team', pr.checkRequest({ ...PAUSED, by: 'robot' }).ok, false);
+check('6d  requests carry no "by"', 'by' in pr.checkRequest({ ...HELP, by: 'client' }).request, false);
+const paused = pr.checkRequest(PAUSED).request;
+const resumed = pr.checkRequest({ ...PAUSED, kind: 'campaign_resumed' }).request;
+const teamPaused = pr.checkRequest({ ...PAUSED, by: 'team' }).request;
+check('6e  only a client pause tags the team', [pr.mentionsTeam(paused), pr.mentionsTeam(resumed), pr.mentionsTeam(teamPaused), pr.mentionsTeam(pr.checkRequest(HELP).request)], [true, false, false, true]);
+check('6f  client pause text', pr.formatRequest(paused, { mention: MENTION }), [
+  `${MENTION} ⏸️ *Buena Vista* paused a campaign from the dashboard`,
+  'Campaign: CEO y COO logísticos · In Prosp: BUENA VISTA | LOGISTIC | COO-CEO',
+  'A pause is often a signal (no time for leads, a holiday, something wrong): call them today.',
+  '<https://dash.neurogrowth.io/admin/crm|Open in admin>',
+].join('\n'));
+check('6g  resume text, same names', pr.formatRequest({ ...resumed, excerpt: resumed.label }), [
+  '▶️ *Buena Vista* resumed a campaign from the dashboard',
+  'Campaign: CEO y COO logísticos',
+  '<https://dash.neurogrowth.io/admin/crm|Open in admin>',
+].join('\n'));
+check('6h  a team pause names the client and View as Client, with no call line', pr.formatRequest(teamPaused).split('\n'), [
+  '⏸️ The team paused a campaign for *Buena Vista* in View as Client',
+  'Campaign: CEO y COO logísticos · In Prosp: BUENA VISTA | LOGISTIC | COO-CEO',
+  '<https://dash.neurogrowth.io/admin/crm|Open in admin>',
+]);
+check('6i  no em dash in the new texts', [paused, resumed, teamPaused].some((r) => /—/.test(pr.formatRequest(r))), false);
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nall portal request checks passed');
