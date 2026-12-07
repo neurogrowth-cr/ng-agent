@@ -103,5 +103,30 @@ check('7c  the runner never writes an event or acknowledges one', [/from\('agent
 check('7d  the only tool it may use is the read-only portal query', index.includes("onlyTools: portalPg ? ['query_portal_db'] : []"), true);
 check('7e  backlog rows only in live', /if \(live\) \{\s*for \(const b of repeats\) \{\s*await recordBacklogItem/.test(index), true);
 
+// ── 8. The two gaps of the first real run (2026-12-07)
+// a) Brand Lift's alerts were last raised on 2026-12-01, carried no check
+// sentence (before ng-axon #468), and Max called them false alarms by
+// reading the client's own name in the sentence as the flagged name.
+check('8a  the previous working day of a Monday is the Friday', [afl.prevWorkday(NOW), afl.prevWorkday(new Date('2026-12-08T15:00:00Z'))], ['2026-12-04', '2026-12-07']);
+const old = { ...red('2026-12-01'), payload: { campaign_id: 'c2', failed: ['copy_identity'] }, subject_key: 'campaign:c2', idempotency_key: 'campaign_identity_block:c2:2026-12-01',
+  summary: 'Campaign BRAND LIFT | X | L1 of Brand Lift CR - Felipe Molina sends as another client (sender or copy); pause it in Prosp today' };
+const oldRows = ['2026-11-27', '2026-11-30', '2026-12-01'].map((d) => ({ ...old, id: Number(d.replace(/-/g, '')), created_at: `${d}T13:00:00Z`, idempotency_key: `campaign_identity_block:c2:${d}` }));
+check('8b  a daily check not raised since before the previous working day is not open', [afl.staleDaily(oldRows[2], NOW), afl.openSubjects(oldRows, { ages: ev.agesBySubject(oldRows), now: NOW }).length], [true, 0]);
+const friday = { ...red('2026-12-04'), subject_key: 'campaign:c3', idempotency_key: 'campaign_identity_block:c3:2026-12-04' };
+check('8c  raised on Friday, read on Monday: still open', [afl.staleDaily(friday, NOW), afl.openSubjects([friday, { ...friday, created_at: '2026-12-03T13:00:00Z' }], { ages: ev.agesBySubject([friday, { ...friday, created_at: '2026-12-03T13:00:00Z' }]), now: NOW }).length], [false, 1]);
+const inbox = { ...red('2026-12-02'), kind: 'needs_human', severity: 'warn', subject_key: 'inbox_reply:1', idempotency_key: 'inbox_unresolved:1', payload: {} };
+check('8d  a one-off alert (not a daily check) stays open until acknowledged', afl.openSubjects([inbox], { ages: ev.agesBySubject([inbox]), now: NOW }).length, 1);
+// b) No check sentence: false_alarm is not allowed.
+check('8e  has the check sentence or not', [afl.hasCheckSentence(evt), afl.hasCheckSentence(old), afl.hasCheckSentence({ payload: { details: ['', 3] } })], [true, false, false]);
+check('8f  the allowed verdicts and the tool follow it', [afl.allowedVerdicts(old), afl.verdictTool(afl.allowedVerdicts(old)).input_schema.properties.verdict.enum, afl.allowedVerdicts(evt)], [['still_true', 'cleared'], ['still_true', 'cleared'], ['false_alarm', 'still_true', 'cleared']]);
+const dec7 = { verdict: 'false_alarm', reason: 'The name flagged in the alert is the campaign\'s own client, so the identity check misread it.', evidence: ['of Brand Lift CR - Felipe Molina sends as another client'] };
+check('8g  the verdict of 2026-12-07 is refused now', afl.validateAgentVerdict(dec7, old).problems, ['false_alarm on an alert that does not say what its check flagged; allowed: still_true, cleared']);
+check('8h  still_true with a next step passes on the same alert', afl.validateAgentVerdict({ verdict: 'still_true', reason: 'The alert does not say what was flagged.', evidence: ['sends as another client (sender or copy)'], next_step: 'Read AXON\'s report in the client thread.' }, old).ok, true);
+check('8i  the prompt says which verdicts are allowed', afl.buildPrompt({ evt: old, age: null, check: 'x' }).includes('Verdicts allowed: still_true, cleared'), true);
+// c) No em or en dashes in what Ron reads.
+const dashed = afl.formatVerdictLine({ evt, age: open[0].age, verdict: { ...good, reason: 'Usage is up \u2014 no limit was hit \u2013 nothing to do.' } });
+check('8j  the verdict line carries no em or en dash', [dashed.includes('\u2014') || dashed.includes('\u2013'), dashed.includes('Usage is up, no limit was hit, nothing to do.')], [false, true]);
+check('8k  safeLine turns a dash into a comma', require('../lib/alertFirstLook').safeLine('a \u2014 b\u2013c, \u2014 d'), 'a, b, c, d');
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nagent-first-look: all checks passed');

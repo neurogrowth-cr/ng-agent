@@ -20011,7 +20011,7 @@ async function agflVerdict(item, correlationId) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const r = await callClaude([{ role: 'user', content: agentFirstLook.buildPrompt(item, { problems }) }], 3, null, correlationId, {
       systemAppend: agentFirstLook.SYSTEM_APPEND,
-      finalTool: agentFirstLook.verdictTool(),
+      finalTool: agentFirstLook.verdictTool(agentFirstLook.allowedVerdicts(item.evt)),
       onlyTools: portalPg ? ['query_portal_db'] : [],
       callSite: 'agent_first_look',
     });
