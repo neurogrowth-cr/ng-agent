@@ -199,5 +199,18 @@ check('8c  post names the agent and its heartbeat', /AXON: 2 reports last week, 
 check('8d  no em dash', silText.includes('\u2014'), false);
 check('8e  older than two weeks is ignored', ev.silentAgents([{ source: 'axon', created_at: ago(20) }], NOW), []);
 
+// ── 9. Contract check across the four copies
+const ownSrc = fs.readFileSync(path.join(__dirname, '..', 'lib', 'agentEvents.js'), 'utf8');
+check('9a  Max parses his own copy', ev.extractContract(ownSrc), ev.ownContract());
+check('9b  own copy has no differences', ev.compareContract(ev.ownContract(), ev.extractContract(ownSrc)), []);
+const drifted = ownSrc.replace("const KINDS = ['needs_human', 'error', 'job_done', 'handoff'];", "const KINDS = ['needs_human', 'error', 'job_done'];");
+check('9c  a dropped kind is a difference', ev.compareContract(ev.ownContract(), ev.extractContract(drifted)),
+  ['KINDS: Max ["needs_human","error","job_done","handoff"], here ["needs_human","error","job_done"]']);
+check('9d  a missing constant is a difference', ev.compareContract(ev.ownContract(), ev.extractContract('const SOURCES = []')).length, 7);
+check('9e  all match, no post', ev.formatContractDrift([{ source: 'axon', repo: 'r', path: 'p', diffs: [] }]), null);
+const driftText = ev.formatContractDrift([{ source: 'kai', repo: 'neurogrowth-cr/ng-automation', path: 'lib/agent-events.js', diffs: [], error: 'GitHub 404' }]);
+check('9f  an unreadable copy is named, never skipped', /Kai .*could not read it \(GitHub 404\)/.test(driftText), true);
+check('9g  three sibling copies watched', ev.SIBLING_COPIES.map((c) => c.source), ['axon', 'revi', 'kai']);
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nagent-events: all checks passed');

@@ -20471,7 +20471,30 @@ async function runSilentAgentsCheck() {
 }
 
 cron.schedule('0 18 * * *', wrapCronJob('runAgentEventsShadowDigest', async () => { await runAgentEventsShadowDigest(); }), { timezone: 'America/Costa_Rica' });
+// Weekly contract check (Ron, 2026-12-07). Monday 09:15 CR: read the copy of
+// the event format in ng-axon, ng-revi and ng-automation from GitHub (the
+// Clarity Brief's token, Contents read) and compare its constants with Max's.
+// Quiet when all match. A copy that cannot be read is named, never skipped.
+async function runAgentEventsContractCheck() {
+  if (agentEvents.eventsMode() === 'off') return;
+  const own = agentEvents.ownContract();
+  const results = [];
+  for (const c of agentEvents.SIBLING_COPIES) {
+    try {
+      const src = await clarityGithub(`/repos/${c.repo}/contents/${c.path}`, 'application/vnd.github.raw');
+      results.push({ ...c, diffs: agentEvents.compareContract(own, agentEvents.extractContract(src)), error: null });
+    } catch (e) {
+      results.push({ ...c, diffs: [], error: e.message });
+    }
+  }
+  const text = agentEvents.formatContractDrift(results);
+  logActivity({ event_type: 'agent_event', event_source: 'cron', action: 'agent_events_contract_check', status: text ? 'gap' : 'ok',
+    output: { drift: results.filter((r) => r.diffs.length).map((r) => r.source), unreadable: results.filter((r) => r.error).map((r) => r.source) } });
+  if (text) await postToSlack(AGENT_EVENTS_CHANNEL, text);
+}
+
 cron.schedule('10 9 * * 1', wrapCronJob('runSilentAgentsCheck', async () => { await runSilentAgentsCheck(); }), { timezone: 'America/Costa_Rica' });
+cron.schedule('15 9 * * 1', wrapCronJob('runAgentEventsContractCheck', async () => { await runAgentEventsContractCheck(); }), { timezone: 'America/Costa_Rica' });
 console.log(`Registered static crons: agent events poll (*/5 * * * *) + shadow digest (0 18 * * * CR) + silent agents (Mon 09:10 CR), mode ${agentEvents.eventsMode()}`);
 
 // Kai escalations report. Recipe: ~/automations/ops/recipes/kai-escalations-digest.md
@@ -25437,6 +25460,7 @@ const STATIC_CRON_SCHEDULES = {
   pollAgentEvents:             '*/5 * * * *',
   runAgentEventsShadowDigest:  '0 18 * * *',
   runSilentAgentsCheck:        '10 9 * * 1',
+  runAgentEventsContractCheck: '15 9 * * 1',
   runClientAttentionAlerts:     '*/30 7-19 * * 1-5',
   runReelsWeekly:               '0 8 * * 1',
   runReelsDailyBrief:           '40 7 * * *',
