@@ -93,7 +93,7 @@ check('6h  snippet caps at 3 and counts the rest', /and 1 more$/.test(grouped[0]
 const mixed = ev.briefCandidates([ev6(1), ev6(2, { source: 'revi' })], { channelUrl: url, now: NOW });
 check('6i  one item per agent', mixed.map(m => m.actor).sort(), ['axon', 'revi']);
 check('6j  acked, errors and old events skipped', ev.briefCandidates([ev6(1, { acked_at: NOW.toISOString() }), ev6(2, { kind: 'error' }), ev6(200)], { now: NOW }).length, 0);
-check('6k  parse key', ev.parseBriefKey('agents:axon:42'), { source: 'axon', maxId: 42 });
+check('6k  parse key', ev.parseBriefKey('agents:axon:42'), { source: 'axon', maxId: 42, errors: false });
 check('6l  foreign key ignored', [ev.parseBriefKey('max:dm:1'), ev.parseBriefKey('agents:hubspot:1')], [null, null]);
 check('6m  ✅, done and ❌ acknowledge, ⏭ does not', ['accepted', 'done', 'dismissed', 'snoozed'].map(ev.acksEvents), [true, true, true, false]);
 const cb = require('../lib/clarityBrief');
@@ -211,6 +211,18 @@ check('9e  all match, no post', ev.formatContractDrift([{ source: 'axon', repo: 
 const driftText = ev.formatContractDrift([{ source: 'kai', repo: 'neurogrowth-cr/ng-automation', path: 'lib/agent-events.js', diffs: [], error: 'GitHub 404' }]);
 check('9f  an unreadable copy is named, never skipped', /Kai .*could not read it \(GitHub 404\)/.test(driftText), true);
 check('9g  three sibling copies watched', ev.SIBLING_COPIES.map((c) => c.source), ['axon', 'revi', 'kai']);
+
+// ── 10. Errors nobody marked handled
+const errRow = (id, hoursAgo, over = {}) => ({ id, created_at: new Date(NOW.getTime() - hoursAgo * 3600e3).toISOString(), source: 'revi', kind: 'error',
+  subject_key: `call:${id}`, summary: `REVI could not score call ${id}`, acked_at: null, ...over });
+const stale = ev.staleErrorCandidates([errRow(1, 50), errRow(2, 72), errRow(3, 10), errRow(4, 60, { acked_at: NOW.toISOString() }), errRow(5, 24 * 9)], { channelUrl: () => 'https://slack.com/x', now: NOW });
+check('10a  only unacked errors between 48 h and 7 days', [stale.length, stale[0].title], [1, 'REVI: 2 errors nobody marked handled']);
+check('10b  its own key, apart from needs_human items', stale[0].dedupeKey, 'agents-errors:revi:2');
+check('10c  key parses as an errors item', ev.parseBriefKey('agents-errors:revi:2'), { source: 'revi', maxId: 2, errors: true });
+check('10d  one stale error names it', ev.staleErrorCandidates([errRow(7, 50)], { now: NOW })[0].title, 'REVI error nobody marked handled: REVI could not score call 7');
+check('10e  fresh errors never reach the brief', ev.staleErrorCandidates([errRow(3, 10)], { now: NOW }), []);
+check('10f  an ack covers the post and its held-back repeats', ev.ERROR_ACK_ROUTES, ['post_error', 'collapsed']);
+check('10g  stale item passes the brief contract', cb.validateClarityBrief({ parent: cb.formatParent({ date: NOW, items: [stale[0]], scanned: cb.scannedLine({}) }), replies: [cb.formatItemReply(stale[0], 1)] }).ok, true);
 
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nagent-events: all checks passed');

@@ -20400,6 +20400,24 @@ async function loadAgentEventsContext(now) {
   return { recentErrorPosts, usedToday, recentRedDms, subjectAges: (await loadAgentEventAges(now)).ages };
 }
 
+// ✅ on an error Max posted to the agent channel: that event, and the repeats
+// of the same subject that were held back, are marked handled. Anyone in the
+// channel may do it; acked_by records who. Max adds ☑️ so it shows it took.
+async function handleAgentEventAck(event, payload) {
+  const id = Number(payload && payload.id);
+  if (!Number.isInteger(id)) return;
+  const nowIso = new Date().toISOString();
+  let q = supabase.from('agent_events').update({ acked_at: nowIso, acked_by: event.user }).is('acked_at', null);
+  q = payload.subject_key
+    ? q.eq('source', payload.source).eq('subject_key', payload.subject_key).in('route', agentEvents.ERROR_ACK_ROUTES).lte('id', id)
+    : q.eq('id', id);
+  const { data, error } = await q.select('id');
+  if (error) throw new Error(`agent_events ack: ${error.message}`);
+  await slack.client.reactions.add({ channel: event.item.channel, timestamp: event.item.ts, name: 'ballot_box_with_check' }).catch(() => {});
+  logActivity({ event_type: 'agent_event', event_source: 'slack', action: 'agent_event_acked', status: 'ok', channel_id: event.item.channel,
+    output: { id, source: payload.source, acked: (data || []).length, by: event.user } });
+}
+
 async function pollAgentEvents() {
   const mode = agentEvents.eventsMode();
   if (mode === 'off') return;
@@ -20414,7 +20432,15 @@ async function pollAgentEvents() {
       if (mode === 'live') {
         try {
           if (d.route === 'dm_ron') await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: agentEvents.formatLive(d.evt, d.age) });
-          else if (d.route === 'post_error') await postToSlack(AGENT_EVENTS_CHANNEL, agentEvents.formatLive(d.evt, d.age));
+          // Tagged with the event id so a ✅ on the post marks it handled
+          // (handleAgentEventAck).
+          else if (d.route === 'post_error') {
+            await slack.client.chat.postMessage({
+              channel: String(AGENT_EVENTS_CHANNEL).replace(/^#/, ''),
+              text: `${agentEvents.formatLive(d.evt, d.age)}\n${agentEvents.ACK_NOTE}`,
+              metadata: { event_type: 'agent_event', event_payload: { id: Number(d.id), source: d.evt.source, subject_key: d.evt.subject_key || '' } },
+            });
+          }
         } catch (err) {
           // Left unconsumed: the next poll retries, and the stale check below
           // speaks up if it keeps failing.
@@ -27005,7 +27031,18 @@ async function collectClarityAgents(now) {
     try { verdicts = agentFirstLook.todaysVerdicts(await aflReadRows(now.getTime() - 86400e3, ['agent_verdict']), now); }
     catch (e) { console.error('[clarity] agent verdicts read failed:', e.message); }
   }
-  return { candidates: agentEvents.briefCandidates(data || [], { channelUrl, ages, cleared, verdicts, now }), scanned: (data || []).length };
+  // Errors posted to the agent channel that nobody put a ✅ on for 48 h come
+  // back here once, one item per agent. A failed read costs only these items.
+  let staleErrors = [];
+  const { data: errRows, error: errErr } = await supabase.from('agent_events')
+    .select('id, created_at, source, kind, subject_key, summary, acked_at')
+    .eq('route', 'post_error').eq('route_mode', 'live').is('acked_at', null).gte('created_at', since).order('created_at', { ascending: false }).limit(200);
+  if (errErr) console.error('[clarity] stale agent errors read failed:', errErr.message);
+  else staleErrors = agentEvents.staleErrorCandidates(errRows || [], { channelUrl: () => `https://slack.com/app_redirect?channel=${String(AGENT_EVENTS_CHANNEL).replace(/^#/, '')}`, now });
+  return {
+    candidates: [...agentEvents.briefCandidates(data || [], { channelUrl, ages, cleared, verdicts, now }), ...staleErrors],
+    scanned: (data || []).length + (errRows || []).length,
+  };
 }
 
 // Second Google account (contact@) uses the same OAuth client with its own
@@ -27328,7 +27365,7 @@ async function handleClarityReaction(event, baseEmoji) {
   if (evKey && agentEvents.acksEvents(decision.status)) {
     const { error: ackErr } = await supabase.from('agent_events')
       .update({ acked_at: new Date().toISOString(), acked_by: event.user })
-      .eq('source', evKey.source).eq('route', 'clarity').is('acked_at', null).lte('id', evKey.maxId);
+      .eq('source', evKey.source).in('route', evKey.errors ? agentEvents.ERROR_ACK_ROUTES : ['clarity']).is('acked_at', null).lte('id', evKey.maxId);
     if (ackErr) console.error(`[clarity] agent_events ack failed: ${ackErr.message}`);
   }
   if (decision.dismissal) {
@@ -27432,6 +27469,11 @@ slack.event('reaction_added', async ({ event }) => {
         const msg = hist.messages && hist.messages[0];
         if (msg && msg.ts === event.item.ts && msg.metadata?.event_type === 'client_attention_alert' && msg.metadata.event_payload) {
           await handleClientAttentionReaction(event, baseEmoji, msg, msg.metadata.event_payload);
+          return;
+        }
+        // Agent error post in the agent channel: ✅ = handled.
+        if (msg && msg.ts === event.item.ts && msg.metadata?.event_type === 'agent_event' && msg.metadata.event_payload && CAMPAIGN_APPROVE_EMOJIS.has(baseEmoji)) {
+          await handleAgentEventAck(event, msg.metadata.event_payload);
           return;
         }
         // Sequence email reply alert in #ng-sales-goats: ✅ = handled. Ahead of
