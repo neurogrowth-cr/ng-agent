@@ -1627,3 +1627,8 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - **Database:** the mirror migration was applied by the dash on 2026-12-07 (93 views).
 - **Pending:** `ASK_READONLY_DATABASE_URL` on Railway (Ron). Until it is set, team lookups through the four tools answer that the copy is not connected.
 - **Tests:** new `test/portal-access.test.js`; full suite green.
+
+## 2026-12-08: A tick marks an agent error handled ([PR #605](https://github.com/neurogrowth-cr/ng-agent/pull/605))
+- **Why:** errors Max posts to #ng-pm-agent from AXON, REVI and Kai had no way to be closed and piled up with no trace of who dealt with them (Ron, 2026-12-08).
+- **Change:** each error post carries the event id in message metadata (`agent_event`) and the line "✅ here when it is handled". A ✅ from anyone in the channel sets `acked_at`/`acked_by` on that event and the held-back repeats of the same subject (`handleAgentEventAck`, routes `post_error` and `collapsed`); Max adds ☑️. An error with no ✅ for 48 h comes back once in the Clarity Brief, one item per agent with a count (`staleErrorCandidates`, key `agents-errors:<source>:<newest id>`); ✅ or ❌ there closes them all.
+- **Tests:** 7 new checks; full suite green. Deployed 2026-12-08 15:03 UTC. The Slack reaction path runs for the first time on the next real error post.
