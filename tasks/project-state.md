@@ -1615,3 +1615,8 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - **Silent agents** (agent event bus spec section 8, Ron 2026-12-07): `runSilentAgentsCheck`, Monday 09:10 CR, names in #ng-pm-agent any agent with reports last week and none this week; quiet otherwise. `lib/agentEvents.js` `silentAgents`, `formatSilentAgents`.
 - **Plan of record:** the agent event bus is recorded in strategy #201 (owed since phase 1).
 - **Tests:** full suite green. Deployed 2026-12-07 23:50 UTC. First check of the fix: tomorrow's 05:30 CR nightly run (confidential rows in `agent_knowledge`, no cut warning).
+
+## 2026-12-07: Weekly check that the four copies of the event format match ([PR #602](https://github.com/neurogrowth-cr/ng-agent/pull/602))
+- **Why:** the agent event format is copied on purpose into ng-axon, ng-revi and ng-automation (wiki contract 16). A change in one copy made the database refuse that agent's rows with only a log line (Ron, 2026-12-07).
+- **Change:** `runAgentEventsContractCheck`, Monday 09:15 CR, reads each copy from GitHub (`clarityGithub`, the Clarity Brief's token) and compares sources, kinds, severities, audiences and the three limits with `lib/agentEvents.js` (`extractContract`, `compareContract`, `formatContractDrift`). Quiet when all match; a difference or an unreadable copy is named in #ng-pm-agent.
+- **Verified:** the three real copies compared in sync on 2026-12-07. 7 new checks; full suite green. Deployed 2026-12-08 01:13 UTC.
