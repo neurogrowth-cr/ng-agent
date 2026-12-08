@@ -221,6 +221,35 @@ check('all four stages are in scope', [S.INITIAL_CONTACT, S.STRIKE_1, S.STRIKE_2
   check('index: fallback writes only in live mode', /verdict === 'whatsapp' && mode === 'live'/.test(block), true);
   check('index: fallback leads use slots of the limit', /\}, limit - emailToWhatsapp\.length, maxExamined\)/.test(SRC2), true);
 }
+// Email 1's own delivery status (Ron, 2026-12-08: the DND flag alone missed bounces).
+{
+  check('record: delivered, opened, clicked are fine', ['delivered', 'opened', 'clicked', 'sent', ''].map((s) => br.classifyEmailRecord(s)), [null, null, null, null, null]);
+  check('record: bounce-like statuses', ['bounced', 'undelivered', 'failed', 'rejected', 'dropped'].map((s) => br.classifyEmailRecord(s)), ['bounce', 'bounce', 'bounce', 'bounce', 'bounce']);
+  check('record: lack of funds is the account, not the address', br.classifyEmailRecord('failed', 'Insufficient funds to send email'), 'account');
+  check('record: spam complaint', [br.classifyEmailRecord('complained'), br.classifyEmailRecord('delivered', { reason: 'marked as spam' })], ['complaint', 'complaint']);
+  const old = NOW - 3 * DAY;
+  const rows = (n, kind) => Array.from({ length: n }, (_, i) => ({ contactId: `${kind || 'ok'}${i}`, at: old, sent: true, dndKind: null, recordKind: kind || null }));
+  check('health: two record bounces under 50 sent is red', br.evaluateEmailHealth([...rows(28), ...rows(2, 'bounce')], NOW).reasons, ['2 rebotes de 30 correos']);
+  check('health: 1 record bounce of 30 stays green', br.evaluateEmailHealth([...rows(29), ...rows(1, 'bounce')], NOW).level, 'green');
+  check('health: a record complaint is red', br.evaluateEmailHealth([...rows(29), ...rows(1, 'complaint')], NOW).reasons, ['1 quejas de spam']);
+  const acct = br.evaluateEmailHealth([...rows(30), ...rows(20, 'account')], NOW);
+  check('health: account refusals are reported, not bounces, not sent', [acct.level, acct.bounced, acct.sent, acct.accountRefused], ['green', 0, 30, 20]);
+  const both = [...rows(28), { contactId: 'x', at: old, sent: true, dndKind: 'bounce', recordKind: 'bounce' }];
+  check('health: DND and record on the same lead count once', br.evaluateEmailHealth(both, NOW).bounced, 1);
+  const T = NOW - DAY;
+  const recs = [
+    { id: 'r3', direction: 'outbound', status: 'opened', dateAdded: new Date(T + 2 * DAY).toISOString() },
+    { id: 'r0', direction: 'outbound', status: 'delivered', dateAdded: new Date(T - 30 * DAY).toISOString() },
+    { id: 'r1', direction: 'outbound', status: 'bounced', dateAdded: new Date(T + 1000).toISOString() },
+    { id: 'r2', direction: 'inbound', status: '', dateAdded: new Date(T + 3600e3).toISOString() },
+  ];
+  check('first outbound record: earliest after the tag, any order', br.firstOutboundRecord(recs, T).id, 'r1');
+  check('first outbound record: none', br.firstOutboundRecord([], T), null);
+  check('verdict reports account refusals apart', / 3 rechazados por la cuenta de GHL \(no son rebotes\)\./.test(br.verdictLine({ mode: 'live', picked: 150, eligible: 900, health: { level: 'green', checked: 0 }, paused: null, email: { tagged: 40, health: { sent: 50, bounced: 0, complaints: 0, unsubscribed: 0, missing: 0, accountRefused: 3 }, paused: null } })), true);
+  const SRC3 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  check('index: email health reads the record status', /row\.recordKind = first && first\.record \? backlogReact\.classifyEmailRecord\(first\.record\.status, first\.record\.error\)/.test(SRC3), true);
+  check('index: a failed record read is unknown, not a bounce', /catch \(err\) \{ return null; \}/.test(SRC3.slice(SRC3.indexOf('async function backlogReactEmailRecord'))), true);
+}
 // Daily cap counts tagged leads only (2026-12-01: held leads ate the cap, 150 fell to 49).
 (async () => {
   const cands = Array.from({ length: 300 }, (_, i) => ({ id: i, kind: i % 3 === 0 ? 'hold' : 'tag' }));
