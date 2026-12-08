@@ -24826,11 +24826,27 @@ async function backlogReactFirstEmail(contactId, sinceMs) {
     if (!backlogReact.isWorkflowEmailThread(m)) continue;
     const at = Date.parse(m.dateAdded || m.createdAt || 0) || 0;
     // The thread turned inbound: the lead answered, so Email 1 went out.
-    if (m.direction === 'inbound') { if (at >= sinceMs) return { at, status: 'replied' }; continue; }
+    if (m.direction === 'inbound') { if (at >= sinceMs) return { at, status: 'replied', record: await backlogReactEmailRecord(m, sinceMs) }; continue; }
     const body = strikeNormalizeText(String(m.body || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' '));
-    if (at >= sinceMs - 60 * 1000 && BACKLOG_STRIKE1_MARKERS.some((mk) => body.includes(mk))) return { at, status: m.status || null };
+    if (at >= sinceMs - 60 * 1000 && BACKLOG_STRIKE1_MARKERS.some((mk) => body.includes(mk))) return { at, status: m.status || null, record: await backlogReactEmailRecord(m, sinceMs) };
   }
   return null;
+}
+
+// Email 1's own record (delivery status and error), or null when it cannot be
+// read: a failed read is "unknown", never a bounce. The thread message lists its
+// records in meta.email.messageIds, not in date order.
+async function backlogReactEmailRecord(threadMsg, sinceMs) {
+  const ids = (threadMsg && threadMsg.meta && threadMsg.meta.email && threadMsg.meta.email.messageIds) || [];
+  const records = [];
+  for (const id of ids.slice(0, 10)) {
+    try {
+      const d = await ghlFetchJson(`https://services.leadconnectorhq.com/conversations/messages/email/${id}`);
+      const r = d && (d.emailMessage || d);
+      if (r && r.direction) records.push(r);
+    } catch (err) { return null; }
+  }
+  return backlogReact.firstOutboundRecord(records, sinceMs);
 }
 function backlogReactMode() {
   const m = String(process.env.BACKLOG_REACT_MODE || 'off').trim().toLowerCase();
@@ -24933,7 +24949,13 @@ async function runBacklogReactivation(correlationId) {
       for (const id of r.output?.tagged_email || []) if (!movedToWhatsapp.has(id)) emailRows.push({ contactId: id, at, sent: false, dndKind: null });
     }
     for (const row of emailRows) {
-      try { row.sent = !!(await backlogReactFirstEmail(row.contactId, row.at)); } catch (err) { /* read as not sent */ }
+      try {
+        const first = await backlogReactFirstEmail(row.contactId, row.at);
+        row.sent = !!first;
+        // Email 1's own delivery status: the bounce signal GHL keeps on the record.
+        row.recordKind = first && first.record ? backlogReact.classifyEmailRecord(first.record.status, first.record.error) : null;
+        row.recordStatus = first && first.record ? String(first.record.status || 'none') : (first ? 'unread' : null);
+      } catch (err) { /* read as not sent */ }
       try {
         const ct = (await ghlFetchJson(`https://services.leadconnectorhq.com/contacts/${row.contactId}`)).contact || {};
         row.dndKind = backlogReact.classifyEmailDnd(ct.dndSettings?.Email);
@@ -24942,6 +24964,8 @@ async function runBacklogReactivation(correlationId) {
       await new Promise((r) => setTimeout(r, 100));
     }
     emailHealth = backlogReact.evaluateEmailHealth(emailRows, now);
+    emailHealth.recordStatuses = {};
+    for (const row of emailRows) if (row.recordStatus) emailHealth.recordStatuses[row.recordStatus] = (emailHealth.recordStatuses[row.recordStatus] || 0) + 1;
     const ePausedRaw = (await hotReadKnowledge([BACKLOG_REACT_EMAIL_PAUSE_KEY])).get(BACKLOG_REACT_EMAIL_PAUSE_KEY);
     emailPaused = ePausedRaw ? (hotParse(ePausedRaw)?.reason || 'pausa manual') : null;
     if (!emailPaused && emailHealth.level !== 'red') emailFallbackRows = backlogReact.emailFallbackCandidates(emailRows, now);
