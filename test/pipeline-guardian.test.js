@@ -130,7 +130,8 @@ check('row 8: unclear → one clarifying question', kindStep(dec({ intent: 'uncl
 const igWaiting = analysisFor([outMsg(2 * H, 'Hola', 'TYPE_INSTAGRAM'), inMsg(30 * MIN, 'Me interesa', 'TYPE_INSTAGRAM')]);
 check('row 9: Instagram lead with no phone and no email → askContact', dec({ analysis: igWaiting, intent: 'interested', contact: {} }).askContact, true);
 check('row 9: Instagram lead with a phone → no ask', dec({ analysis: igWaiting, intent: 'interested', contact: { phone: '+506' } }).askContact, false);
-check('reply window closed, no email → skip window_closed', kindStep(dec({ analysis: analysisFor([inMsg(25 * H, 'Hola, me interesa')]), intent: 'interested', contact: {} })), ['skip', 'reply', 'window_closed', 'whatsapp']);
+// Ron, 2026-12-08: a lead who wrote still waits after Meta's window closes, so it is a signal, not a silent skip.
+check('reply window closed, no email → signal window_closed', kindStep(dec({ analysis: analysisFor([inMsg(25 * H, 'Hola, me interesa')]), intent: 'interested', contact: {} })), ['signal', 'signal', 'window_closed', 'whatsapp']);
 check('a burst still settling waits', dec({ analysis: analysisFor([inMsg(MIN, 'Hola')]), intent: 'interested' }).reason, 'settling');
 check('Call Booked never gets an action', dec({ intent: 'interested', stageId: S.CALL_BOOKED }).reason, 'call_booked_or_later');
 
@@ -581,6 +582,33 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   const i = SRC.indexOf('const campaignSilent = !convo && backlogReact.inCampaign(c.tags);');
   check('index: campaign cards are skipped only after the thread is read', i > 0 && SRC.indexOf('guardian.threadState(messages', i) < SRC.indexOf('guardian.campaignSkip(', i), true);
   check('index: the old pre-read campaign skip is gone', /if \(!convo && backlogReact\.inCampaign\(c\.tags\)\) \{ skip\('backlog_campaign'\)/.test(SRC), false);
+}
+
+// Lead has the last word for longer than 48 h (Ron, 2026-12-08).
+{
+  const row = (id, daysAgo) => ({ id, contactId: `ct-${id}`, lastMessageDate: NOW - daysAgo * DAY });
+  const rows = [row('fresh', 1), row('d3', 3), row('d10', 10), row('d29', 29), row('d31', 31)];
+  check('old waiting: 48 h to 30 days, newest first', pg.pickOldWaiting(rows, { now: NOW }).map((c) => c.id), ['d3', 'd10', 'd29']);
+  const seenToday = new Map([['d3', `${pg.crDay(NOW)}|${NOW - 3 * DAY}`]]);
+  check('old waiting: at most once a CR day', pg.pickOldWaiting(rows, { now: NOW, seen: seenToday }).map((c) => c.id), ['d10', 'd29']);
+  const wroteAgain = new Map([['d3', `${pg.crDay(NOW)}|${NOW - 4 * DAY}`]]);
+  check('old waiting: the lead writing again makes it new', pg.pickOldWaiting(rows, { now: NOW, seen: wroteAgain }).map((c) => c.id)[0], 'd3');
+  const yesterday = new Map([['d3', `${pg.crDay(NOW - DAY)}|${NOW - 3 * DAY}`]]);
+  check('old waiting: read again the next day', pg.pickOldWaiting(rows, { now: NOW, seen: yesterday }).map((c) => c.id)[0], 'd3');
+  check('old waiting: capped per run', pg.pickOldWaiting(rows, { now: NOW, max: 2 }).length, 2);
+  const kv = (o) => ({ value: JSON.stringify(o) });
+  const reps = pg.emailRepliersFromSeqRows([kv({ s: 'posted', cid: 'a', replyAt: NOW - 13 * DAY }), kv({ s: 'skipped', cid: 'b', replyAt: NOW - DAY }), kv({ s: 'posted', cid: 'c', replyAt: NOW - 40 * DAY }), { value: 'not json' }, kv({ s: 'posted', cid: 'a', replyAt: NOW - 2 * DAY })], NOW);
+  check('email repliers: posted replies in 30 days, newest per contact', [...reps.entries()], [['a', NOW - 2 * DAY]]);
+  // The real case: an email reply, then our WhatsApp failed; the lead still has the last word.
+  const failedAfter = [wf(13 * DAY + H, 'Hola, sigue interesado?', 'TYPE_EMAIL'), inMsg(13 * DAY, 'si claro es de mi total interes', 'TYPE_EMAIL'), outMsg(13 * DAY - 5 * MIN, 'Hola!', 'TYPE_WHATSAPP', { status: 'failed' })];
+  const lw = pg.threadState(failedAfter);
+  check('failed send after an email reply: the lead spoke last', [lw.leadSpokeLast, lw.channel], [true, 'email']);
+  const SRC2 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  check('index: inbound search covers 30 days', /hotSearchConversations\(now - guardian\.CONFIG\.lastWordLookbackMs, '&lastMessageDirection=inbound'\)/.test(SRC2), true);
+  check('index: old waiting marked read only after handling', /await handle\(w\.convo, w\.card\);\s*if \(w\.memoKey\) _guardianOldSeen\.set/.test(SRC2), true);
+  check('index: email repliers are not held by the silent day cap', /!lastWordIds\.has\(card\.contactId\) && cardsToday >= GUARDIAN_MAX_CARDS_PER_DAY/.test(SRC2), true);
+  const cw = SRC2.indexOf("if (openConvos.has(c.id)) { skip('card_waiting'); return; }");
+  check('index: card_waiting still checked before reading', cw > 0 && cw < SRC2.indexOf('const messages = await guardianExpandEmail(await guardianMessages(c));'), true);
 }
 
 if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }

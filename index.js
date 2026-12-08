@@ -23854,6 +23854,9 @@ const GUARDIAN_EMAIL_SUBJECT = process.env.GUARDIAN_EMAIL_SUBJECT || 'Seguimient
 const _guardianThreadCache = new Map();  // conversationId → { lastMessageDate, messages }
 const _guardianVerdictCache = new Map(); // newest inbound message id → classification
 let _guardianSilentCursor = 0;
+// Older "lead wrote last" conversations and email repliers already read this CR
+// day (conversationId -> "<day>|<lastMessageDate>", "email:<contactId>" -> day).
+const _guardianOldSeen = new Map();
 let _guardianFirstRunStored = false;
 const guardianSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const guardianReact = igGuideReact;
@@ -23995,24 +23998,59 @@ async function guardianPopulation(now, stats) {
   const byContact = new Map();
   for (const o of cards) if (o.contactId && !byContact.has(o.contactId)) byContact.set(o.contactId, o);
   stats.cards = byContact.size;
-  const inbound = await hotSearchConversations(now - guardian.CONFIG.inboundLookbackMs, '&lastMessageDirection=inbound');
+  // One search covers 30 days of "the lead wrote last" (about 215 rows, 3 calls
+  // on 2026-12-08). The last 48 h are read every run as before; older ones a few
+  // per run and at most once a CR day each (Ron, 2026-12-08).
+  const inbound = await hotSearchConversations(now - guardian.CONFIG.lastWordLookbackMs, '&lastMessageDirection=inbound');
+  const recentFrom = now - guardian.CONFIG.inboundLookbackMs;
+  const withCard = (c) => {
+    const card = byContact.get(c.contactId);
+    if (!card) return null;
+    const opps = Array.isArray(c.opportunities) ? c.opportunities.slice() : [];
+    if (!opps.some((o) => o.id === card.id)) opps.push({ id: card.id, pipelineId: card.pipelineId, pipelineStageId: card.pipelineStageId, status: card.status });
+    return { convo: { ...c, opportunities: opps }, card };
+  };
   const waiting = [];
   const seen = new Set();
   for (const c of inbound) {
-    const card = byContact.get(c.contactId);
-    if (!card || seen.has(c.contactId)) continue;
+    if (Number(c.lastMessageDate) < recentFrom || seen.has(c.contactId)) continue;
+    const w = withCard(c);
+    if (!w) continue;
     seen.add(c.contactId);
-    const opps = Array.isArray(c.opportunities) ? c.opportunities.slice() : [];
-    if (!opps.some((o) => o.id === card.id)) opps.push({ id: card.id, pipelineId: card.pipelineId, pipelineStageId: card.pipelineStageId, status: card.status });
-    waiting.push({ convo: { ...c, opportunities: opps }, card });
+    waiting.push(w);
   }
+  const oldRows = inbound.filter((c) => !seen.has(c.contactId) && byContact.has(c.contactId));
+  for (const c of guardian.pickOldWaiting(oldRows, { now, seen: _guardianOldSeen, max: guardian.CONFIG.oldWaitingPerRun })) {
+    if (seen.has(c.contactId)) continue;
+    seen.add(c.contactId);
+    // Marked read only once handled (see guardianRun), so a run that hits its
+    // card cap leaves the rest for the next run.
+    waiting.push({ ...withCard(c), old: true, memoKey: c.id, memoValue: `${guardian.crDay(now)}|${Number(c.lastMessageDate) || 0}` });
+  }
+  stats.oldWaiting = waiting.filter((w) => w.old).length;
+  // Email repliers whose conversation row shows a newer send of ours (a failed
+  // WhatsApp after the reply): read once a CR day from the silent path.
+  const lastWord = [];
+  try {
+    const { data: seqRows, error: sErr } = await supabase.from('agent_knowledge').select('value')
+      .like('key', 'seq-reply:%').gte('updated_at', new Date(now - guardian.CONFIG.lastWordLookbackMs).toISOString()).limit(500);
+    if (sErr) throw new Error(sErr.message);
+    const day = guardian.crDay(now);
+    for (const [cid] of guardian.emailRepliersFromSeqRows(seqRows, now)) {
+      const card = byContact.get(cid);
+      if (!card || seen.has(cid) || _guardianOldSeen.get(`email:${cid}`) === day) continue;
+      seen.add(cid);
+      lastWord.push(card);
+    }
+  } catch (err) { console.warn(`[guardian] email repliers read failed: ${err.message}`); }
+  stats.emailRepliers = lastWord.length;
   const silentCards = [...byContact.values()].filter((o) => !seen.has(o.contactId));
   const order = guardian.orderSilentCards(silentCards, { now, cursor: _guardianSilentCursor, max: GUARDIAN_MAX_SILENT_READS });
-  const silent = order.silent;
+  const silent = [...lastWord, ...order.silent];
   _guardianSilentCursor = order.cursor;
   stats.silentCandidates = silentCards.length;
   stats.silentRecent = order.recent;
-  return { waiting, silent };
+  return { waiting, silent, lastWordIds: new Set(lastWord.map((o) => o.contactId)) };
 }
 
 // A silent card has no conversation row: shape one from the opportunity.
@@ -24222,7 +24260,7 @@ async function guardianRun(now, mode, stats, correlationId) {
   // could get a strike, so the run holds and counts as a failure (fail closed).
   const clientEmails = await loadActiveClientEmails();
   if (!clientEmails) throw new Error('client list unavailable (portal client_dashboards)');
-  const { waiting, silent } = await guardianPopulation(now, stats);
+  const { waiting, silent, lastWordIds } = await guardianPopulation(now, stats);
   stats.waiting = waiting.length;
 
   // One card per conversation, step and CR day; never a second card on a lead
@@ -24256,7 +24294,7 @@ async function guardianRun(now, mode, stats, correlationId) {
       const campaignSilent = !convo && backlogReact.inCampaign(c.tags);
       if (openConvos.has(c.id)) { skip('card_waiting'); return; }
       // Only silent cards are rationed: a lead who wrote to us is never capped.
-      if (!convo && !campaignSilent && cardsToday >= GUARDIAN_MAX_CARDS_PER_DAY) { stats.dayCapHit = true; skip('day_cap'); return; }
+      if (!convo && !campaignSilent && !lastWordIds.has(card.contactId) && cardsToday >= GUARDIAN_MAX_CARDS_PER_DAY) { stats.dayCapHit = true; skip('day_cap'); return; }
       // Email threads expanded into their records, each reduced to the words that
       // email added (no HTML, no quoted original).
       const messages = await guardianExpandEmail(await guardianMessages(c));
@@ -24295,7 +24333,9 @@ async function guardianRun(now, mode, stats, correlationId) {
           ? 'Le mandó un audio, una foto o un archivo: Max no puede verlo. Ábralo y contéstele usted.'
           : action.reason === 'call_request'
             ? `El prospecto pide hablar: confirme el día y la hora y agéndelo.${free.length ? ` Libres en la agenda: ${free.join(' · ')} (hora Costa Rica).` : ''}`
-            : (cls && (cls.summary_es || cls.reason_es)) || 'Respuesta caliente: tómela usted.';
+            : action.reason === 'window_closed'
+              ? `Escribió hace más de 24 h y la ventana de Meta cerró: contéstele con una plantilla o llámelo.${cls && (cls.summary_es || cls.reason_es) ? ` ${cls.summary_es || cls.reason_es}` : ''}`
+              : (cls && (cls.summary_es || cls.reason_es)) || 'Respuesta caliente: tómela usted.';
       }
       const row = {
         contact_id: c.contactId, conversation_id: c.id, opportunity_id: card.id, contact_name: c.contactName || c.fullName || null,
@@ -24364,10 +24404,12 @@ async function guardianRun(now, mode, stats, correlationId) {
   for (const w of waiting) {
     if (made() >= GUARDIAN_MAX_DRAFTS_PER_RUN) { stats.capHit = true; break; }
     await handle(w.convo, w.card);
+    if (w.memoKey) _guardianOldSeen.set(w.memoKey, w.memoValue);
   }
   for (const card of silent) {
     if (made() >= GUARDIAN_MAX_DRAFTS_PER_RUN) { stats.capHit = true; break; }
     await handle(null, card);
+    if (lastWordIds.has(card.contactId)) _guardianOldSeen.set(`email:${card.contactId}`, today);
   }
   if (stats.failures && !made() && stats.leadsRead === 0) throw new Error(`${stats.failures} conversation(s) failed and nothing was read`);
 }
