@@ -1620,3 +1620,10 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - **Why:** the agent event format is copied on purpose into ng-axon, ng-revi and ng-automation (wiki contract 16). A change in one copy made the database refuse that agent's rows with only a log line (Ron, 2026-12-07).
 - **Change:** `runAgentEventsContractCheck`, Monday 09:15 CR, reads each copy from GitHub (`clarityGithub`, the Clarity Brief's token) and compares sources, kinds, severities, audiences and the three limits with `lib/agentEvents.js` (`extractContract`, `compareContract`, `formatContractDrift`). Quiet when all match; a difference or an unreadable copy is named in #ng-pm-agent.
 - **Verified:** the three real copies compared in sync on 2026-12-07. 7 new checks; full suite green. Deployed 2026-12-08 01:13 UTC.
+
+## 2026-12-07: Team members' free SQL reads the portal copy without finances or keys ([PR #599](https://github.com/neurogrowth-cr/ng-agent/pull/599))
+- **Why:** Ron's ruling 2026-12-07: the whole team gets free SQL on the portal, but no finances and no keys. Until now anyone in Slack could read every portal table through Max.
+- **Change:** `lib/portalAccess.js` routes `query_portal_db`, `search_portal_schema`, `list_portal_tables` and `describe_portal_table` by who asks. Ron, and Max's own jobs (no user), read `public` as `max_readonly`. Everyone else reads schema `ask` as `ask_readonly` through `ASK_READONLY_DATABASE_URL` (pool `teamPortalPg`): the dash's mirror with the same table and column names, minus finance tables and columns and every key, secret, token and login. Team SQL drops `public.` prefixes; a missing table or column says it is not available to them. Prompt rule 6 updated. Fixed tools unchanged.
+- **Database:** the mirror migration was applied by the dash on 2026-12-07 (93 views).
+- **Pending:** `ASK_READONLY_DATABASE_URL` on Railway (Ron). Until it is set, team lookups through the four tools answer that the copy is not connected.
+- **Tests:** new `test/portal-access.test.js`; full suite green.
