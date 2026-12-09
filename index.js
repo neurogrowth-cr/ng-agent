@@ -18811,6 +18811,47 @@ function handlePortalRequest(req, res) {
   });
 }
 
+// ─── MONTHLY CLIENT REPORT READY (dash → #ng-marktech-internal) ──────────────
+// The dash writes each client's 30-day report (numbers and diagnosis) the
+// morning its cycle closes and calls this (dash src/lib/monthly-report/notify.ts).
+// Max posts one line to the fulfillment channel and tags the two reviewers,
+// Gerald and Valeria, because nothing reaches the client until one of them
+// approves it in Admin (Ron, 2026-12-08, plan of record UPDATE 2026-12-08).
+// Same auth as portal requests. MONTHLY_REPORT_NOTICE_MODE=dry_run sends it to
+// Ron's DM instead, with no tags. Each report id posts once (24 h memory).
+// Rules and text: lib/monthlyReportNotice.js.
+const monthlyReportNoticeLib = require('./lib/monthlyReportNotice');
+const MONTHLY_REPORT_REVIEWERS = monthlyReportNoticeLib.reviewersFrom(process.env.MONTHLY_REPORT_REVIEWERS);
+const monthlyReportSeen = portalRequestLib.createSeen(24 * 60 * 60 * 1000);
+
+function handleMonthlyReportReady(req, res) {
+  readPortalWebhook(req, res, async (payload, json) => {
+    const checked = monthlyReportNoticeLib.checkNotice(payload);
+    if (!checked.ok) {
+      console.warn(`[monthly-report] refused: ${checked.problem}`);
+      return json(400, { ok: false, error: checked.problem });
+    }
+    const notice = checked.notice;
+    if (monthlyReportSeen.has(notice.id)) return json(200, { ok: true, duplicate: true });
+    monthlyReportSeen.add(notice.id);
+    const live = String(process.env.MONTHLY_REPORT_NOTICE_MODE || 'live').trim().toLowerCase() !== 'dry_run';
+    const text = monthlyReportNoticeLib.formatNotice(notice, { mentions: live ? MONTHLY_REPORT_REVIEWERS : [] });
+    try {
+      const posted = live
+        ? await slack.client.chat.postMessage({ channel: PORTAL_REQUEST_CHANNEL, text, unfurl_links: false })
+        : await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `[DRY RUN → ${PORTAL_REQUEST_CHANNEL}, tags the reviewers]\n${text}`, unfurl_links: false });
+      console.log(`[monthly-report] posted ${notice.id} (${live ? 'live' : 'dry_run'})`);
+      logActivity({ event_type: 'alert', event_source: 'webhook', action: `monthlyReport:${notice.status}`, status: 'success' });
+      return json(200, { ok: true, posted: true, mode: live ? 'live' : 'dry_run', channel: posted?.channel || null, ts: posted?.ts || null });
+    } catch (err) {
+      monthlyReportSeen.delete(notice.id);
+      console.error(`[monthly-report] post failed for ${notice.id}: ${err.message}`);
+      logActivity({ event_type: 'alert', event_source: 'webhook', action: `monthlyReport:${notice.status}`, status: 'error', error_message: err.message });
+      return json(502, { ok: false, error: 'slack post failed' });
+    }
+  });
+}
+
 // ─── PORTAL REQUEST UPDATES (dash Take it / Send update / overdue / Close) ───
 // The dash calls this when a team member takes a help request, sends the
 // client an update or closes it, and once when a request passes its response
@@ -18931,6 +18972,8 @@ const healthServer = http.createServer((req, res) => {
     handlePortalRequest(req, res);
   } else if (req.url === '/webhook/portal-request-update' && req.method === 'POST') {
     handlePortalRequestUpdate(req, res);
+  } else if (req.url === '/webhook/monthly-report-ready' && req.method === 'POST') {
+    handleMonthlyReportReady(req, res);
   } else if (req.url === '/webhook/agency-move-overdue' && req.method === 'POST') {
     handleAgencyMoveOverdue(req, res);
   } else {
