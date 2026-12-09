@@ -20603,6 +20603,76 @@ async function runLicenseRosterReport(correlationId) {
 }
 cron.schedule('0 8 * * 1,4', wrapCronJob('runLicenseRosterReport', async (c) => { await runLicenseRosterReport(c); }), { timezone: 'America/Costa_Rica' });
 
+// ─── SALES NAVIGATOR SEAT WATCH (fulfillment) ───────────────────────────────
+// Ron and Valeria, 2026-12-08: a Sales Navigator seat lasts 27 days and is
+// renewed by hand from the provider's Google Sheet, which only grows, so seats
+// lapsed unseen. Recipe: ~/automations/ops/recipes/sales-nav-seat-watch.md.
+// Weekdays 08:10 CR: a DM to the person who renews seats, only when there is
+// something to request, activate or fix that day. Mondays and Thursdays the
+// same run also posts the full board in OPS_BRIEF_CHANNEL (no activation links
+// in a channel). Read-only on the sheet (Max's Google login) and on portalPg;
+// pure logic in lib/salesNavSeats.js. A sheet that cannot be read, has no
+// dated row, or a post that breaks its contract: nothing goes out, Ron gets a
+// DM, the cron run is recorded as an error.
+// Kill switch SN_SEAT_WATCH=off. SN_SEAT_WATCH_DM_TO (user ids, comma
+// separated) and SN_SEAT_WATCH_TO (channel or user id) reroute the two posts;
+// SN_SEAT_SHEET_ID points at another sheet.
+const salesNavSeats = require('./lib/salesNavSeats');
+const SN_SEAT_DM_DEFAULT = 'U09Q3BXJ18B'; // Valeria Rosales, fulfillment
+async function runSalesNavSeatWatch(correlationId, { now = new Date() } = {}) {
+  if (String(process.env.SN_SEAT_WATCH || '') === 'off') return;
+  if (!portalPg) throw new Error('PORTAL_READONLY_DATABASE_URL is not set; Sales Navigator seat watch skipped');
+  const sheetId = String(process.env.SN_SEAT_SHEET_ID || '').trim() || salesNavSeats.DEFAULT_SHEET_ID;
+  const dmTargets = (String(process.env.SN_SEAT_WATCH_DM_TO || '').trim() || SN_SEAT_DM_DEFAULT).split(',').map((x) => x.trim()).filter(Boolean);
+  const boardTarget = String(process.env.SN_SEAT_WATCH_TO || '').trim() || OPS_BRIEF_CHANNEL;
+  const fail = async (what, problems) => {
+    await slack.client.chat.postMessage({ channel: RON_SLACK_ID,
+      text: `⚠️ Sales Navigator seat watch: ${what} NOT sent: ${problems.join('; ')}. Nothing went out for it.` }).catch(() => {});
+    throw new Error(`sales nav seat watch (${what}) failed: ${problems.join('; ')}`);
+  };
+
+  let summary;
+  try {
+    const sheetsApi = google.sheets({ version: 'v4', auth: getGoogleAuth() });
+    const [lines, clientRows] = await Promise.all([
+      salesNavSeats.readSeatSheet(sheetsApi, sheetId, now),
+      salesNavSeats.readSeatClients(portalPg),
+    ]);
+    summary = salesNavSeats.summarizeSeats({ lines, clientRows, now });
+  } catch (err) {
+    await fail('read', [err.message]);
+  }
+  const readProblems = salesNavSeats.checkSeatRead(summary);
+  if (readProblems.length) await fail('read', readProblems);
+
+  const sent = { dm: 0, board: false };
+  const dm = salesNavSeats.formatSeatDm(summary, sheetId);
+  if (dm) {
+    const problems = salesNavSeats.checkSeatPost(dm, summary, 'dm');
+    if (problems.length) await fail('DM', problems);
+    for (const user of dmTargets) {
+      const posted = await slack.client.chat.postMessage({ channel: user, text: dm, unfurl_links: false, unfurl_media: false });
+      if (!posted || posted.ok === false) throw new Error(`sales nav seat DM not delivered to ${user}`);
+      sent.dm += 1;
+    }
+  }
+
+  const crWeekday = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Costa_Rica', weekday: 'short' }).format(now);
+  if (crWeekday === 'Mon' || crWeekday === 'Thu') {
+    const board = salesNavSeats.formatSeatBoard(summary, sheetId);
+    const problems = board ? salesNavSeats.checkSeatPost(board, summary, 'board') : ['empty board'];
+    if (problems.length) await fail('board', problems);
+    const posted = /^[CDGU][A-Z0-9]{6,}$/.test(boardTarget)
+      ? await slack.client.chat.postMessage({ channel: boardTarget, text: board, unfurl_links: false, unfurl_media: false })
+      : await executeChannelPost(boardTarget, board, null, correlationId);
+    if (!posted || posted.ok === false) throw new Error(`sales nav seat board not posted to ${boardTarget}`);
+    sent.board = true;
+  }
+  logActivity({ event_type: 'report', event_source: 'cron', action: 'runSalesNavSeatWatch', status: 'ok',
+    output: { dm_sent: sent.dm, board_posted: sent.board, ...summary.totals }, correlation_id: correlationId });
+}
+cron.schedule('10 8 * * 1-5', wrapCronJob('runSalesNavSeatWatch', async (c) => { await runSalesNavSeatWatch(c); }), { timezone: 'America/Costa_Rica' });
+
 // ─── CLIENT ATTENTION (fulfillment) ─────────────────────────────────────────
 // Mon + Thu report and urgent alerts in #ng-fullfillment-ops (Ron, 2026-09-23).
 // Slack posting RETIRED 2026-10-14; the crons are unscheduled (see below).
@@ -25561,6 +25631,7 @@ const STATIC_CRON_SCHEDULES = {
   runCampaignHealthWbrReminder: '30 15 * * 1',
   runKaiEscalationsDigest:      '30 8 * * 1',
   runLicenseRosterReport:       '0 8 * * 1,4',
+  runSalesNavSeatWatch:         '10 8 * * 1-5',
   runApptDeletionSweep:         '20 7,10,13,16,19 * * *',
   runAutoStrikeMover:           '0 7,9,11,13,15,17,19,21 * * *',
   // The audit declares itself, so a run where it dies shows up as stale on the
