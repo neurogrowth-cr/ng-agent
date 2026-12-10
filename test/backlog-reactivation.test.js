@@ -250,6 +250,46 @@ check('all four stages are in scope', [S.INITIAL_CONTACT, S.STRIKE_1, S.STRIKE_2
   check('index: email health reads the record status', /row\.recordKind = first && first\.record \? backlogReact\.classifyEmailRecord\(first\.record\.status, first\.record\.error\)/.test(SRC3), true);
   check('index: a failed record read is unknown, not a bounce', /catch \(err\) \{ return null; \}/.test(SRC3.slice(SRC3.indexOf('async function backlogReactEmailRecord'))), true);
 }
+// Meta refusing a recipient is not a failure (Ron, 2026-12-10: 20 of the 26
+// failures that paused the campaign on 12-09 were Meta's per-person cap).
+{
+  const at = NOW - 2 * DAY;
+  const ECO = 'In order to maintain a healthy ecosystem engagement, the message failed to be delivered.';
+  const NOWA = 'Message Undeliverable - Unable to deliver message. Reasons can include: 1. The recipient phone number is not a WhatsApp phone number.';
+  const EXP = "Failed to send message because this user's phone number is part of an experiment";
+  const FUNDS = 'Agency has insufficient funds';
+  check('classify: per-person cap', br.classifyWaFailure(ECO), 'limite_por_persona');
+  check('classify: second ecosystem wording', br.classifyWaFailure('This message was not delivered to maintain healthy ecosystem engagement.'), 'limite_por_persona');
+  check('classify: not on WhatsApp', br.classifyWaFailure(NOWA), 'sin_whatsapp');
+  check('classify: experiment', br.classifyWaFailure(EXP), 'experimento_meta');
+  check('classify: funds is ours', br.classifyWaFailure(FUNDS), null);
+  check('classify: unknown or empty is ours', [br.classifyWaFailure('Template paused'), br.classifyWaFailure(null)], [null, null]);
+  const batch = (spec) => {
+    const enrolled = [], sends = new Map(); let i = 0;
+    for (const [n, val] of spec) for (let k = 0; k < n; k++) { const id = `c${i++}`; enrolled.push({ contactId: id, at }); if (val) sends.set(id, { at, ...val }); }
+    return [enrolled, sends];
+  };
+  // The 12-07 cohort: 119 checked, 90 delivered, 20 cap, 4 not on WhatsApp, 2 experiment, 3 missing.
+  const [e1, s1] = batch([[90, { status: 'read' }], [20, { status: 'failed', error: ECO }], [4, { status: 'failed', error: NOWA }], [2, { status: 'failed', error: EXP }], [3, null]]);
+  const h1 = br.evaluateHealth(e1, s1, NOW);
+  check('12-07 cohort is green, refusals counted apart', [h1.level, h1.failed, h1.declined, h1.declinedBy, h1.missing], ['green', 0, 26, { limite_por_persona: 20, sin_whatsapp: 4, experimento_meta: 2 }, 3]);
+  const [e2, s2] = batch([[26, { status: 'delivered' }], [4, { status: 'failed', error: FUNDS }]]);
+  check('4 funds failures of 30 is yellow as before', br.evaluateHealth(e2, s2, NOW).level, 'yellow');
+  const [e3, s3] = batch([[22, { status: 'delivered' }], [8, { status: 'failed', error: FUNDS }]]);
+  check('8 funds failures of 30 is red as before', [br.evaluateHealth(e3, s3, NOW).level, br.evaluateHealth(e3, s3, NOW).reasons], ['red', ['27% de plantillas fallidas']]);
+  const [e4, s4] = batch([[40, { status: 'delivered' }], [60, { status: 'failed', error: ECO }]]);
+  const h4 = br.evaluateHealth(e4, s4, NOW);
+  check('60% refused by Meta is red with its own reason', [h4.level, h4.failed, h4.reasons], ['red', 0, ['Meta rechazó el 60% de las plantillas por destinatario (el número puede estar limitado)']]);
+  const [e5, s5] = batch([[70, { status: 'delivered' }], [20, { status: 'failed', error: ECO }], [10, { status: 'failed', error: 'Template paused by Meta' }]]);
+  const h5 = br.evaluateHealth(e5, s5, NOW);
+  check('mix: our 10% is not over the yellow line, refusals apart', [h5.level, h5.failed, h5.declined], ['green', 10, 20]);
+  const [e6, s6] = batch([[70, { status: 'delivered' }], [10, { status: 'failed', error: ECO }], [20, { status: 'failed', error: 'unknown error' }]]);
+  check('mix: our 20 of 100 failing still reaches red past 20%', br.evaluateHealth([...e6, { contactId: 'x', at }], new Map([...s6, ['x', { at, status: 'failed' }]]), NOW).level, 'red');
+  const line = br.verdictLine({ mode: 'live', picked: 150, eligible: 500, health: h1, paused: null });
+  check('verdict shows the refusals apart', / Meta rechazó 26 por destinatario \(límite por persona 20, sin WhatsApp 4, experimento de Meta 2\), no cuentan como fallos\./.test(line), true);
+  const SRC3 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  check('index: the first send carries its error', /return \{ at, status: m\.status \|\| null, error: m\.error \|\| null \}/.test(SRC3), true);
+}
 // Daily cap counts tagged leads only (2026-12-01: held leads ate the cap, 150 fell to 49).
 (async () => {
   const cands = Array.from({ length: 300 }, (_, i) => ({ id: i, kind: i % 3 === 0 ? 'hold' : 'tag' }));

@@ -25151,7 +25151,8 @@ async function backlogReactFirstSend(contactId, sinceMs) {
     if (m.direction !== 'outbound' || m.messageType !== 'TYPE_WHATSAPP') continue;
     const at = Date.parse(m.dateAdded || m.createdAt || 0) || 0;
     const body = strikeNormalizeText(m.body);
-    if (at >= sinceMs - 60 * 1000 && BACKLOG_STRIKE1_MARKERS.some((mk) => body.includes(mk))) return { at, status: m.status || null };
+    // The error says whether Meta refused this recipient or our setup failed.
+    if (at >= sinceMs - 60 * 1000 && BACKLOG_STRIKE1_MARKERS.some((mk) => body.includes(mk))) return { at, status: m.status || null, error: m.error || null };
   }
   return null;
 }
