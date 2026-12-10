@@ -1675,3 +1675,9 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - **Not live until Ron sets the variable** with Jose's entry only. Until then behavior is unchanged.
 - Not covered: Jose's "Impromptu"-titled calls (before his calendar was connected, ~2026-12-02) still fail the VoC title filter.
 - Tests: `test/voc-extra-accounts.test.js`; suite green (117 files).
+
+## 2026-12-10: Meta refusals per recipient no longer pause the backlog campaign (#621); a run lost to a deploy
+- 12-08: the 09:30 backlog run died at 09:35 when the #608 deploy restarted Max. It had tagged 72 leads (56 WhatsApp, 16 email, from the two GHL workflow execution logs) and wrote no `backlog_react_run` row, so those leads are outside the health check and the email fallback. Rule since: no ng-agent deploy between 09:25 and 09:50 CR on weekdays.
+- 12-09 and 12-10: the run paused itself on "22% de plantillas fallidas" (12-07 cohort: 26 of 119 failed; 20 Meta per-recipient marketing cap "healthy ecosystem", 4 not on WhatsApp, 2 Meta experiment). A pause tags nobody, the email track included, so nobody was contacted on 12-09 and 12-10. Flag cleared 12-10 10:06 CR at Ron's go.
+- #621 (`f10aaab`, live 10:10 CR): `classifyWaFailure` counts those three recipient-level refusals as `declined`, reported apart (`declined`, `declinedBy`, `declinedShare`) and outside the failed share; funds, template, auth and unknown errors stay `failed` with the same thresholds; more than half a batch declined is red on its own reason (the number itself throttled). Read-only on the 12-07 cohort: green (90 delivered, 0 failed, 26 declined, 3 missing), so the 12-11 run goes out.
+- Open: leads Meta keeps refusing could get the strikes by email instead (the reverse of #576); the run could log as it goes so a restart does not lose its record.
