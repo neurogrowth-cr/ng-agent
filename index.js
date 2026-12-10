@@ -14979,17 +14979,49 @@ function vocIsSalesCallTitle(title) {
   return !VOC_TITLE_EXCLUDE.some(x => t.includes(x));
 }
 
-async function vocFetchFathomMeetings(sinceISO) {
+// Closers outside the paid Fathom team record on their own account (Jose since
+// 2026-11-26), which the team key cannot list: his sales calls stopped reaching
+// the VoC. FATHOM_EXTRA_ACCOUNTS takes REVI's format, `owner-email:personal-key`
+// pairs, comma-separated. Only owners who are closers (CLOSER_SLACK) are read,
+// so a fulfillment account's delivery calls never pass as sales calls, and only
+// recordings that owner made are kept. Set it on ng-pm-MAX with the closers'
+// entries only.
+function vocParseExtraAccounts(raw, closerEmails) {
+  const closers = new Set((closerEmails || []).map((e) => String(e || '').trim().toLowerCase()));
+  return String(raw || '').split(',').map((x) => x.trim()).filter(Boolean).map((pair) => {
+    const cut = pair.indexOf(':');
+    const owner = cut > 0 ? pair.slice(0, cut).trim().toLowerCase() : '';
+    const key = cut > 0 ? pair.slice(cut + 1).trim() : '';
+    return owner.includes('@') && key && closers.has(owner) ? { owner, key } : null;
+  }).filter(Boolean);
+}
+function vocRecorderEmail(m) {
+  const rb = m && m.recorded_by;
+  return String((rb && (typeof rb === 'string' ? rb : rb.email)) || '').trim().toLowerCase();
+}
+// Adds an extra account's own recordings to the team listing, without repeats.
+function vocMergeOwnMeetings(items, mine, owner) {
+  const seen = new Set(items.map(vocMeetingRecordingId));
+  for (const m of mine || []) {
+    const rid = vocMeetingRecordingId(m);
+    if (!rid || seen.has(rid) || vocRecorderEmail(m) !== owner) continue;
+    seen.add(rid);
+    items.push(m);
+  }
+  return items;
+}
+
+async function vocFetchMeetingsWithKey(key, sinceISO, salesTeamOnly) {
   const items = [];
   let cursor = null;
   for (let page = 0; page < 10; page++) {
     const params = new URLSearchParams();
-    params.append('teams[]', 'Sales');
+    if (salesTeamOnly) params.append('teams[]', 'Sales');
     params.set('created_after', sinceISO);
     params.set('include_transcript', 'true');
     if (cursor) params.set('cursor', cursor);
     const res = await fetch('https://api.fathom.ai/external/v1/meetings?' + params.toString(), {
-      headers: { 'X-Api-Key': process.env.FATHOM_API_KEY },
+      headers: { 'X-Api-Key': key },
     });
     if (!res.ok) {
       const bodyText = (await res.text().catch(() => '')).slice(0, 200);
@@ -14999,6 +15031,20 @@ async function vocFetchFathomMeetings(sinceISO) {
     items.push(...(body.items || []));
     cursor = body.next_cursor || null;
     if (!cursor) break;
+  }
+  return items;
+}
+
+// The team's Sales listing, then each closer's own account. A failing personal
+// key is logged and skipped: it never costs the team's calls.
+async function vocFetchFathomMeetings(sinceISO) {
+  const items = await vocFetchMeetingsWithKey(process.env.FATHOM_API_KEY, sinceISO, true);
+  for (const acct of vocParseExtraAccounts(process.env.FATHOM_EXTRA_ACCOUNTS, Object.keys(CLOSER_SLACK))) {
+    try {
+      vocMergeOwnMeetings(items, await vocFetchMeetingsWithKey(acct.key, sinceISO, false), acct.owner);
+    } catch (err) {
+      console.warn(`VoC: Fathom account of ${acct.owner} could not be listed:`, err.message);
+    }
   }
   return items;
 }
@@ -26456,6 +26502,15 @@ async function fathomGetTranscriptSegments(recordingId, callDateISO) {
         continue;
       }
       if (!res.ok) {
+        // A closer's own account (FATHOM_EXTRA_ACCOUNTS) opens what the team key cannot.
+        for (const acct of vocParseExtraAccounts(process.env.FATHOM_EXTRA_ACCOUNTS, Object.keys(CLOSER_SLACK))) {
+          try {
+            const own = await fetch(`${FATHOM_API_BASE}/recordings/${encodeURIComponent(recordingId)}/transcript`, {
+              headers: { 'X-Api-Key': acct.key, Accept: 'application/json' },
+            });
+            if (own.ok) { const d = await own.json(); return d.transcript || d.segments || d.items || []; }
+          } catch (_) { /* next account, then the listing */ }
+        }
         console.warn(`Fathom transcript ${recordingId} → ${res.status}, trying the meetings listing`);
         return fathomTranscriptFromListing(recordingId, callDateISO);
       }
