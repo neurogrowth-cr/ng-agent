@@ -9893,6 +9893,20 @@ slack.message(async ({ message, say }) => {
     return;
   }
 
+  // "backlog now" from Ron runs today's backlog reactivation batch on demand
+  // (Ron 2026-12-10, after a pause and a restart cost two days). Same run as the
+  // 09:30 cron: health check, pause flag, cap and logging all apply; the verdict
+  // reaches Ron by DM as usual. One run at a time, cron included.
+  if (userId === RON_SLACK_ID && !dmThreadTs && backlogReact.isBacklogNowCommand(message.text)) {
+    if (backlogReactRunning) { await dmSay('La reactivación ya está corriendo; el resumen llega aquí al terminar.'); return; }
+    await dmSay('Corriendo la reactivación del backlog ahora. El resumen llega aquí en unos minutos.');
+    (async () => {
+      try { await runBacklogReactivation(newCorrelationId()); }
+      catch (e) { await dmSay(`⚠️ La reactivación falló: ${String((e && e.message) || e).slice(0, 200)}`); }
+    })();
+    return;
+  }
+
   // ── Outcome-card thread replies (deterministic — the card knows its call) ──
   let cardThreadHint = '';
   if (message.thread_ts && message.thread_ts !== message.ts) {
@@ -25228,7 +25242,15 @@ async function ghlSetContactField(contactId, fieldId, value) {
 // 25 minutes since the email track (2026-11-24): the run also reads up to 14 days
 // of email leads. Rows older than started_at back off this value; none are left.
 const BACKLOG_REACT_RUN_TIMEOUT_MS = 25 * 60 * 1000;
+// One run at a time: the 09:30 cron and Ron's "backlog now" DM share this guard.
+let backlogReactRunning = false;
 async function runBacklogReactivation(correlationId) {
+  if (backlogReactRunning) { console.log('backlog-react: a run is already going, skipping this one'); return; }
+  backlogReactRunning = true;
+  try { return await runBacklogReactivationOnce(correlationId); }
+  finally { backlogReactRunning = false; }
+}
+async function runBacklogReactivationOnce(correlationId) {
   const mode = backlogReactMode();
   if (mode === 'off') return;
   const now = Date.now();
