@@ -1693,3 +1693,7 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 
 - A clean monthly client report now goes to the client by itself 24 hours after the dash writes it (dash #731, plan of record UPDATE 2026-12-10). The dash sends `autoSendAt` with `POST /webhook/monthly-report-ready`; `lib/monthlyReportNotice.js` prints it in Costa Rica time ("It goes to the client by itself on Dec 11, 6:23 AM") and says anyone in fulfillment can send it sooner, regenerate it or skip it. A flagged report (`needs_attention`) never carries a send time and says it waits for a person. A value that is not a date is ignored.
 - Only the lib and `test/monthly-report-notice.test.js` changed (24 checks). Not seen yet: a real post; the first comes with the next report the dash writes (daily run at 12:20 UTC).
+
+## 2026-12-10: "backlog now" runs the backlog batch on demand (#624)
+- Ron asked to send the day's batch after the pause of 12-09 and 12-10. #624 (`be394ae`): a top-level DM `backlog now` / `backlog ahora` / `reactivación ahora` from Ron to Max runs `runBacklogReactivation` at once, with the same health check, pause flag, cap, logging and verdict DM; the cron and the DM share one in-memory run guard. Matcher `isBacklogNowCommand` in `lib/backlogReactivation.js` ignores the "*Sent using* Claude" footer.
+- First use 12-10 13:11 CR (sent from Ron's account through Claude at his request): 150 tagged (132 WhatsApp, 18 email), 0 tag failures, green (90 delivered, 0 failed, 26 declined by Meta per recipient); 183 left in the backlog.
