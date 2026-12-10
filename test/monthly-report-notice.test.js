@@ -37,7 +37,7 @@ check(
   [
     '<@U0BAAC0KS82> <@U09Q3BXJ18B> 📄 Monthly report ready to review: *Consultora Ejemplo*',
     'Period: 2026-11-09 to 2026-12-09',
-    '<https://dash.neurogrowth.io/admin/campaign-health?section=reports|Open Monthly reports> · Read both PDFs, then approve, regenerate with a note, or skip. Nothing is sent to the client until one of you approves.',
+    '<https://dash.neurogrowth.io/admin/campaign-health?section=reports|Open Monthly reports> · Read both PDFs, then approve and send, regenerate with a note, or skip.',
   ].join('\n')
 );
 check('2b  a dry run tags nobody', mr.formatNotice(notice).startsWith('📄 Monthly report'), true);
@@ -48,6 +48,14 @@ check('2e  a month with no outreach says what to do', mr.reasonText('no_activity
 check('2f  a failed diagnosis says what to do', mr.reasonText('diagnosis_failed: timeout').includes('Regenerate with a note'), true);
 check('2g  the client name cannot inject Slack markup', mr.formatNotice(mr.checkNotice({ ...READY, clientName: 'Acme <!channel> & Co' }).notice).includes('*Acme &lt;!channel&gt; &amp; Co*'), true);
 check('2h  an unknown note is escaped, not dropped', mr.reasonText('<b>x</b>'), '&lt;b&gt;x&lt;/b&gt;');
+
+// ── 2b. When it sends itself
+const timed = mr.checkNotice({ ...READY, autoSendAt: '2026-12-11T12:23:00.000Z' }).notice;
+check('2i  a clean report says when it goes out, in Costa Rica time', mr.formatNotice(timed).includes('⏱️ It goes to the client by itself on Dec 11, 6:23 AM (Costa Rica).'), true);
+check('2j  and that anyone can stop it', mr.formatNotice(timed).includes('Until then anyone in fulfillment can send it now, regenerate it with a note, or skip it.'), true);
+check('2k  a flagged report never carries a send time', mr.checkNotice({ ...READY, status: 'needs_attention', note: 'validation: 1 finding(s)', autoSendAt: '2026-12-11T12:23:00.000Z' }).notice.autoSendAt, null);
+check('2l  a flagged report says it waits for a person', mr.formatNotice(flagged).includes('This one does not send by itself.'), true);
+check('2m  a send time that is not a date is ignored', mr.checkNotice({ ...READY, autoSendAt: 'soon' }).notice.autoSendAt, null);
 
 // ── 3. Reviewers
 check('3a  the default reviewers are Gerald and Valeria', mr.reviewersFrom(''), ['U0BAAC0KS82', 'U09Q3BXJ18B']);
