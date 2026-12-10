@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Dry run of the Sales Navigator seat watch (lib/salesNavSeats.js). Reads the
 // provider's real sheet with Max's Google login and the portal with Max's
-// read-only key, and prints the DM and the channel board Max would send. It
+// read-only key, and prints the DM, the channel board and the two escalation
+// messages Max would send. It
 // posts nothing and writes nothing.
 //
 //   node scripts/sales-nav-seats-dry.js                    what Max sees now
@@ -65,6 +66,22 @@ function googleAuth() {
   console.log('\n===== DM =====');
   if (dm) console.log(`${hide(dm)}\n\nContrato: ${S.checkSeatPost(dm, summary, 'dm').join('; ') || 'ok'}`);
   else console.log('(día sin pendientes: no se envía DM)');
+
+  const pg2 = new Client({ connectionString: process.env.PORTAL_READONLY_DATABASE_URL, ssl: { rejectUnauthorized: false } });
+  await pg2.connect();
+  let seen;
+  try { seen = await S.readEscalatedKeys(pg2); } finally { await pg2.end(); }
+  const esc = S.seatEscalations(summary, seen);
+  console.log(`\n===== ESCALACIÓN AL CANAL (nuevos: ${esc.newChannel.length} de ${esc.channel.length}; ya avisados antes: ${seen.size} claves) =====`);
+  if (esc.newChannel.length) {
+    const text = S.formatSeatEscalation(summary, esc.channel, ['U09Q3BXJ18B', 'U0BAAC0KS82'], sheetId);
+    console.log(`${hide(text)}\n\nContrato: ${S.checkSeatPost(text, summary, 'escalation', esc.channel.length).join('; ') || 'ok'}`);
+  } else console.log('(nada nuevo: no se publica)');
+  console.log(`\n===== SEGUNDO DM (nuevos: ${esc.newSecond.length} de ${esc.second.length}) =====`);
+  if (esc.newSecond.length) {
+    const text = S.formatSeatSecondDm(summary, esc.second, sheetId);
+    console.log(`${hide(text)}\n\nContrato: ${S.checkSeatPost(text, summary, 'second', esc.second.length).join('; ') || 'ok'}`);
+  } else console.log('(nada nuevo: no se envía)');
 
   const board = S.formatSeatBoard(summary, sheetId);
   console.log('\n===== CANAL (lunes y jueves) =====');

@@ -20832,6 +20832,12 @@ cron.schedule('0 8 * * 1,4', wrapCronJob('runLicenseRosterReport', async (c) => 
 // pure logic in lib/salesNavSeats.js. A sheet that cannot be read, has no
 // dated row, or a post that breaks its contract: nothing goes out, Ron gets a
 // DM, the cron run is recorded as an error.
+// Escalation (Ron, 2026-12-10), each step once per seat: after the daily DM, a
+// post in the board channel tagging the DM owners when a seat has been expired
+// 2 days or a ready line unactivated 3 days; then a second DM to Valeria
+// (SN_SEAT_SECOND_DM_TO) when a client has been 5 days without a seat. The
+// keys already escalated are read back from this cron's own agent_activity
+// rows; if that read fails no escalation goes out and Ron gets a DM.
 // Kill switch SN_SEAT_WATCH=off. SN_SEAT_WATCH_DM_TO (user ids, comma
 // separated) and SN_SEAT_WATCH_TO (channel or user id) reroute the two posts;
 // SN_SEAT_SHEET_ID points at another sheet.
@@ -20839,12 +20845,17 @@ const salesNavSeats = require('./lib/salesNavSeats');
 // Valeria Rosales (fulfillment, renews the seats) and Gerald Arias as her
 // backup (Ron, 2026-12-09): both get the same DM.
 const SN_SEAT_DM_DEFAULT = 'U09Q3BXJ18B,U0BAAC0KS82';
+const SN_SEAT_SECOND_DM_DEFAULT = 'U09Q3BXJ18B'; // Valeria only, for now (Ron, 2026-12-10)
 async function runSalesNavSeatWatch(correlationId, { now = new Date() } = {}) {
   if (String(process.env.SN_SEAT_WATCH || '') === 'off') return;
   if (!portalPg) throw new Error('PORTAL_READONLY_DATABASE_URL is not set; Sales Navigator seat watch skipped');
   const sheetId = String(process.env.SN_SEAT_SHEET_ID || '').trim() || salesNavSeats.DEFAULT_SHEET_ID;
   const dmTargets = (String(process.env.SN_SEAT_WATCH_DM_TO || '').trim() || SN_SEAT_DM_DEFAULT).split(',').map((x) => x.trim()).filter(Boolean);
   const boardTarget = String(process.env.SN_SEAT_WATCH_TO || '').trim() || OPS_BRIEF_CHANNEL;
+  const secondTargets = (String(process.env.SN_SEAT_SECOND_DM_TO || '').trim() || SN_SEAT_SECOND_DM_DEFAULT).split(',').map((x) => x.trim()).filter(Boolean);
+  const postBoardChannel = async (text) => (/^[CDGU][A-Z0-9]{6,}$/.test(boardTarget)
+    ? slack.client.chat.postMessage({ channel: boardTarget, text, unfurl_links: false, unfurl_media: false })
+    : executeChannelPost(boardTarget, text, null, correlationId));
   const fail = async (what, problems) => {
     await slack.client.chat.postMessage({ channel: RON_SLACK_ID,
       text: `⚠️ Sales Navigator seat watch: ${what} NOT sent: ${problems.join('; ')}. Nothing went out for it.` }).catch(() => {});
@@ -20865,7 +20876,7 @@ async function runSalesNavSeatWatch(correlationId, { now = new Date() } = {}) {
   const readProblems = salesNavSeats.checkSeatRead(summary);
   if (readProblems.length) await fail('read', readProblems);
 
-  const sent = { dm: 0, board: false };
+  const sent = { dm: 0, board: false, escalation: false, second: 0 };
   const dm = salesNavSeats.formatSeatDm(summary, sheetId);
   if (dm) {
     const problems = salesNavSeats.checkSeatPost(dm, summary, 'dm');
@@ -20882,14 +20893,47 @@ async function runSalesNavSeatWatch(correlationId, { now = new Date() } = {}) {
     const board = salesNavSeats.formatSeatBoard(summary, sheetId);
     const problems = board ? salesNavSeats.checkSeatPost(board, summary, 'board') : ['empty board'];
     if (problems.length) await fail('board', problems);
-    const posted = /^[CDGU][A-Z0-9]{6,}$/.test(boardTarget)
-      ? await slack.client.chat.postMessage({ channel: boardTarget, text: board, unfurl_links: false, unfurl_media: false })
-      : await executeChannelPost(boardTarget, board, null, correlationId);
+    const posted = await postBoardChannel(board);
     if (!posted || posted.ok === false) throw new Error(`sales nav seat board not posted to ${boardTarget}`);
     sent.board = true;
   }
+
+  // Escalation. `escalated` carries every key this cron has ever escalated
+  // that is still open, so the next run reads it back and stays quiet.
+  let escalated = [];
+  let escalationError = null;
+  try {
+    const seen = await salesNavSeats.readEscalatedKeys(portalPg);
+    const esc = salesNavSeats.seatEscalations(summary, seen);
+    escalated = [...esc.channelKeys.filter((k) => seen.has(k)), ...esc.secondKeys.filter((k) => seen.has(k))];
+    if (esc.newChannel.length) {
+      const text = salesNavSeats.formatSeatEscalation(summary, esc.channel, dmTargets, sheetId);
+      const problems = salesNavSeats.checkSeatPost(text, summary, 'escalation', esc.channel.length);
+      if (problems.length) throw new Error(`escalation post contract: ${problems.join('; ')}`);
+      const posted = await postBoardChannel(text);
+      if (!posted || posted.ok === false) throw new Error(`escalation not posted to ${boardTarget}`);
+      sent.escalation = true;
+      escalated.push(...esc.channelKeys.filter((k) => !seen.has(k)));
+    }
+    if (esc.newSecond.length) {
+      const text = salesNavSeats.formatSeatSecondDm(summary, esc.second, sheetId);
+      const problems = salesNavSeats.checkSeatPost(text, summary, 'second', esc.second.length);
+      if (problems.length) throw new Error(`second DM contract: ${problems.join('; ')}`);
+      for (const user of secondTargets) {
+        const posted = await slack.client.chat.postMessage({ channel: user, text, unfurl_links: false, unfurl_media: false });
+        if (!posted || posted.ok === false) throw new Error(`second DM not delivered to ${user}`);
+        sent.second += 1;
+      }
+      escalated.push(...esc.secondKeys.filter((k) => !seen.has(k)));
+    }
+  } catch (err) {
+    escalationError = err;
+  }
+  // Logged even when the escalation failed, so what did go out is on record.
   logActivity({ event_type: 'report', event_source: 'cron', action: 'runSalesNavSeatWatch', status: 'ok',
-    output: { dm_sent: sent.dm, board_posted: sent.board, ...summary.totals }, correlation_id: correlationId });
+    output: { dm_sent: sent.dm, board_posted: sent.board, escalation_posted: sent.escalation, second_dm_sent: sent.second,
+      escalated, ...summary.totals }, correlation_id: correlationId });
+  if (escalationError) await fail('escalation', [escalationError.message]);
 }
 cron.schedule('10 8 * * 1-5', wrapCronJob('runSalesNavSeatWatch', async (c) => { await runSalesNavSeatWatch(c); }), { timezone: 'America/Costa_Rica' });
 
