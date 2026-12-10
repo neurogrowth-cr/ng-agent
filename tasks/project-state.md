@@ -1665,3 +1665,6 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - **Not changed:** the portal write whitelist; no database change.
 - **The other ask from the review** (Max answering end-of-day reports with "Recibido"): no change needed. The last such reply was on 2026-09-24; the channel handler ignores untagged top-level posts outside Max's own channel, and those reports are no longer posted there.
 - **Not verified:** the first real note, until someone asks for one. Full suite green.
+
+## 2026-12-09 (later): the seat watch DM also goes to Gerald
+- Ron: Gerald is Valeria's backup for Sales Navigator renewals. `SN_SEAT_DM_DEFAULT` now holds both ids, so each gets the same weekday DM. `SN_SEAT_WATCH_DM_TO` still overrides the list.
