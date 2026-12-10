@@ -167,5 +167,18 @@ const long = S.summarizeSeats({ lines: S.parseSeatRows([HEADER,
 check('expired 43 days ago stays in the daily DM', long.expired.length === 1 && long.stale.length === 0 && long.activate.length === 1);
 check('SQL reads back only this cron', /action = 'runSalesNavSeatWatch'/.test(S.SQL.escalated));
 
+// Optional comments column (Ron, 2026-12-10): the latest row's note rides on the line.
+const H2 = [...HEADER, 'Comentarios'];
+const noted = S.summarizeSeats({ lines: S.parseSeatRows([H2,
+  [...row(1, 'James', 'james', { created: -30, activated: -30 }), 'LinkedIn bloqueó la cuenta — esperando\nal cliente, null undefined <@U1> `x`'],
+  [...row(2, 'Renewed', 'renewed', { created: -3, activated: -3 }), ''],
+], today), clientRows: clients, now });
+const notedDm = S.formatSeatDm(noted);
+check('note shows on the line, one line, no markup, no em dash', notedDm.includes('· nota: "LinkedIn bloqueó la cuenta, esperando al cliente, null undefined @U1 x"'), notedDm);
+check('a note saying null does not break the contract', S.checkSeatPost(notedDm, noted, 'dm').length === 0, S.checkSeatPost(notedDm, noted, 'dm').join('; '));
+check('no note, no label', !S.formatSeatBoard(noted).split('\n').find((l) => l.includes('RENEWED CO')).includes('nota:'));
+check('sheet without the column still reads', sum.people.every((p) => p.comment === ''));
+check('long note is cut', S.cleanComment('a'.repeat(400)).length === 160);
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nall good');

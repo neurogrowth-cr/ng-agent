@@ -1697,3 +1697,6 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 ## 2026-12-10: "backlog now" runs the backlog batch on demand (#624)
 - Ron asked to send the day's batch after the pause of 12-09 and 12-10. #624 (`be394ae`): a top-level DM `backlog now` / `backlog ahora` / `reactivación ahora` from Ron to Max runs `runBacklogReactivation` at once, with the same health check, pause flag, cap, logging and verdict DM; the cron and the DM share one in-memory run guard. Matcher `isBacklogNowCommand` in `lib/backlogReactivation.js` ignores the "*Sent using* Claude" footer.
 - First use 12-10 13:11 CR (sent from Ron's account through Claude at his request): 150 tagged (132 WhatsApp, 18 email), 0 tag failures, green (90 delivered, 0 failed, 26 declined by Meta per recipient); 183 left in the backlog.
+
+## 2026-12-10 (later): the seat watch reads a comments column
+- Ron will ask Valeria to add a comments column to the license sheet, to say why a seat is blocked. `lib/salesNavSeats.js` reads an optional column headed Comments, Comentarios, Notas, Notes or Observaciones and shows the latest row's text on that person's line (`nota: "..."`, one line, 160 characters, Slack markup removed) in the DM, the board and both escalation messages. A sheet without the column reads as before. A note does not change any state or stop an escalation.
