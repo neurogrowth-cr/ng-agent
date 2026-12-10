@@ -133,5 +133,39 @@ check('slug: NA is none', S.linkedinSlug('NA') === null);
 check('today is the Costa Rica day', S.crSerial(new Date('2026-12-10T05:30:00Z')) === today);
 check('SQL skips the demo client', /is_demo/.test(S.SQL.clients));
 
+// Escalation (Ron, 2026-12-10): channel post, then a second DM, each once per seat.
+const esc = S.seatEscalations(sum);
+check('channel step: expired 2+ days and a ready line unactivated 3+ days', names(esc.channel).sort().join() === 'BUENA VISTA SOLUTIONS,KATHY ARGUEDAS - DIY,NOBODY KNOWS', names(esc.channel).join(','));
+check('second step: only a client 5+ days without a seat', names(esc.second).join() === 'KATHY ARGUEDAS - DIY', names(esc.second).join(','));
+check('first run: everything past a step is new', esc.newChannel.length === 3 && esc.newSecond.length === 1);
+check('stale never-had-a-seat lines do not escalate', !names(esc.channel).some((n) => /COSIBA|EMMIS/.test(n)) && !names(esc.second).some((n) => /COSIBA|EMMIS/.test(n)));
+check('inactive clients do not escalate', !names(esc.channel).some((n) => n.startsWith('GONE')));
+const seen = S.escalatedKeysFromRows([{ output: { escalated: [...esc.channelKeys, ...esc.secondKeys] } }, { output: JSON.stringify({ dm_sent: 2 }) }, { output: null }]);
+const again = S.seatEscalations(sum, seen);
+check('second run: nothing is new, nothing fires', again.newChannel.length === 0 && again.newSecond.length === 0 && again.channel.length === 3);
+const partial = S.seatEscalations(sum, new Set(esc.channelKeys.slice(0, 2)));
+check('one new seat fires the step and the post lists all open ones', partial.newChannel.length === 1 && partial.channel.length === 3);
+check('a renewed-then-expired seat is a new key', !seen.has(esc.channelKeys[0].replace(/\d+$/, (d) => String(Number(d) + 27))));
+
+const escPost = S.formatSeatEscalation(sum, esc.channel, ['U09Q3BXJ18B', 'U0BAAC0KS82']);
+const secondDm = S.formatSeatSecondDm(sum, esc.second);
+console.log(`\n${escPost}\n\n${secondDm}\n`);
+check('channel post passes its contract', S.checkSeatPost(escPost, sum, 'escalation', esc.channel.length).length === 0, S.checkSeatPost(escPost, sum, 'escalation', esc.channel.length).join('; '));
+check('channel post tags both owners and carries no link', escPost.includes('<@U09Q3BXJ18B> <@U0BAAC0KS82>') && !escPost.includes('abrir link'));
+check('channel post with nobody tagged fails', S.checkSeatPost(S.formatSeatEscalation(sum, esc.channel, []), sum, 'escalation', esc.channel.length).includes('nobody is tagged'));
+check('second DM passes its contract', S.checkSeatPost(secondDm, sum, 'second', esc.second.length).length === 0, S.checkSeatPost(secondDm, sum, 'second', esc.second.length).join('; '));
+check('second DM says since when and what is missing', secondDm.includes('sin licencia desde el 3 dic (hace 6 días)') && secondDm.includes('falta activar') && secondDm.includes('abrir link'));
+check('second DM contract catches a dropped line', S.checkSeatPost(secondDm.replace(/^• .*\n/m, ''), sum, 'second', esc.second.length).length > 0);
+check('nothing past a step: no post', S.formatSeatEscalation(quiet, [], ['U1']) === null && S.formatSeatSecondDm(quiet, []) === null);
+
+// A client who lost a seat never goes quiet, however long ago.
+const long = S.summarizeSeats({ lines: S.parseSeatRows([HEADER,
+  row(1, 'Lost', 'renewed', { created: -70, activated: -70 }),
+  row(2, 'Lost Link', 'james', { status: 'Expired', created: -80, activated: -80 }),
+  row(3, 'Lost Link', 'james', { status: '', created: -40 }),
+], today), clientRows: clients, now });
+check('expired 43 days ago stays in the daily DM', long.expired.length === 1 && long.stale.length === 0 && long.activate.length === 1);
+check('SQL reads back only this cron', /action = 'runSalesNavSeatWatch'/.test(S.SQL.escalated));
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nall good');
