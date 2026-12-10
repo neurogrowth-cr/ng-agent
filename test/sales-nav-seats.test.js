@@ -180,5 +180,15 @@ check('no note, no label', !S.formatSeatBoard(noted).split('\n').find((l) => l.i
 check('sheet without the column still reads', sum.people.every((p) => p.comment === ''));
 check('long note is cut', S.cleanComment('a'.repeat(400)).length === 160);
 
+// A note puts a seat on hold: daily DM yes, escalation no (Ron, 2026-12-10).
+const held = S.summarizeSeats({ lines: S.parseSeatRows([H2,
+  [...row(1, 'James', 'james', { created: -40, activated: -40 }), 'cliente de vacaciones'],
+  [...row(2, 'Kathy', 'kathy', { created: -40, activated: -40 }), ''],
+], today), clientRows: clients, now });
+const heldEsc = S.seatEscalations(held);
+check('seat with a note is not escalated', names(heldEsc.channel).join() === 'KATHY ARGUEDAS - DIY' && names(heldEsc.second).join() === 'KATHY ARGUEDAS - DIY');
+check('seat with a note is counted on hold', names(heldEsc.onHold).join() === 'BUENA VISTA SOLUTIONS');
+check('seat with a note stays in the daily DM', S.formatSeatDm(held).includes('BUENA VISTA SOLUTIONS') && S.formatSeatDm(held).includes('nota: "cliente de vacaciones"'));
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nall good');
