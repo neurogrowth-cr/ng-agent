@@ -1688,3 +1688,8 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - "Once" has no table: each run logs the escalated keys in its `agent_activity` report row (`output.escalated`) and the next run reads them back on `portalPg` (90 days). If that read fails no escalation goes out and Ron gets a DM; the daily DM and the board are not blocked.
 - A client who had a seat and lost it never goes quiet now: the 14-day rule only applies to a line for someone who never had a seat (Emmis Capital, Cosiba on 2026-12-10).
 - Dry run 2026-12-10: the next run posts the channel escalation for Kathy Arguedas and Buena Vista and sends the second DM for Kathy, unless they are solved first.
+
+## 2026-12-10: the monthly report notice says when a report sends itself (#625, `c75faf8`, deployed)
+
+- A clean monthly client report now goes to the client by itself 24 hours after the dash writes it (dash #731, plan of record UPDATE 2026-12-10). The dash sends `autoSendAt` with `POST /webhook/monthly-report-ready`; `lib/monthlyReportNotice.js` prints it in Costa Rica time ("It goes to the client by itself on Dec 11, 6:23 AM") and says anyone in fulfillment can send it sooner, regenerate it or skip it. A flagged report (`needs_attention`) never carries a send time and says it waits for a person. A value that is not a date is ignored.
+- Only the lib and `test/monthly-report-notice.test.js` changed (24 checks). Not seen yet: a real post; the first comes with the next report the dash writes (daily run at 12:20 UTC).
