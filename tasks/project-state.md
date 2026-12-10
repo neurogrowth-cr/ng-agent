@@ -1658,3 +1658,10 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - **Verified:** the list's row count equals `calls_assigned` for every closer and month since August (244 of 244 rows, 10 closer-months, read on the portal 2026-12-09). Full suite green, 3 test files added or extended.
 - **Not verified:** the first real round-cap wrap-up and the first `closer_calls_list` call; both leave rows in `agent_activity`. The round cap stays at 7.
 - **Keep in step:** `CLOSER_CALLS_SQL` copies the view's rules. A change to `closer_month_scorecard` in the dash needs the same change here.
+
+## 2026-12-09: A team member can ask Max to save a note on a prospect ([PR #616](https://github.com/neurogrowth-cr/ng-agent/pull/616))
+- **Why:** on 2026-10-09 a closer dictated a note about a prospect. Max tried `update_portal_record` on `revops_prospects.notes`, which is not on the write whitelist, and told the closer to add it by hand in GHL (found in the 90-day read of `agent_activity`; Ron asked for the fix on 2026-12-09).
+- **Change:** new tool `add_prospect_note` (`lib/prospectNote.js`): finds the prospect in the portal (read only), then saves the note on the prospect's GHL contact, signed with who asked and the day. Several matches save nothing and return the candidates. `update_portal_record` on `revops_prospects` names the right tool. The tool is on the send-claim guard's list.
+- **Not changed:** the portal write whitelist; no database change.
+- **The other ask from the review** (Max answering end-of-day reports with "Recibido"): no change needed. The last such reply was on 2026-09-24; the channel handler ignores untagged top-level posts outside Max's own channel, and those reports are no longer posted there.
+- **Not verified:** the first real note, until someone asks for one. Full suite green.
