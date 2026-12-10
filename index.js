@@ -141,6 +141,8 @@ const portalPg = process.env.PORTAL_READONLY_DATABASE_URL
 // database. Same URL as the dash's Preguntar (shared pooler, IPv4). Who reads
 // which pool: lib/portalAccess.js.
 const portalAccess = require('./lib/portalAccess');
+const neverSilent = require('./lib/neverSilent');
+const closerCalls = require('./lib/closerCalls');
 const teamPortalPg = process.env.ASK_READONLY_DATABASE_URL
   ? new Pool({
       connectionString: process.env.ASK_READONLY_DATABASE_URL,
@@ -373,7 +375,7 @@ KEY TABLES
 - v_phase0_fulfillment — pre-portal pipeline view: phase0_step, days_in_phase0, terms_accepted_at, booking_calendar_url.
 - flywheel_activation_workflow — customer_id, step_name (activation_call_done, activation_recap_done, campaign_configuration_approved, flywheel_ready), completed_at.
 - flywheel_ai_onboarding (+ _workflow) — flywheel intake, linkedin_handle, clerk_user_id. WARNING: go_live_at is a PROVISIONING timestamp set before the activation call — it is NOT the campaign launch date.
-- revops_appointments / revops_sales_outcomes / revops_prospects / setter_claims / lead_posts — GHL-native sales truth since the 2026-07-23 cutover.
+- revops_appointments / revops_sales_outcomes / revops_prospects / setter_claims / lead_posts: GHL-native sales truth since the 2026-07-23 cutover. Joins: revops_appointments.prospect_id → revops_prospects.id (full_name, email, company); revops_sales_outcomes.appointment_id → revops_appointments.id (outcome, payment_status, next_action_date). The call's time is revops_appointments.scheduled_start (UTC); closer_id and setter_id are emails. For a closer's calls of a month, one by one, use closer_calls_list, never this SQL: which calls count has rules the tool already applies.
 - iclosed_webhook_deliveries / ghl_webhook_deliveries — raw webhook payload history (iClosed rows frozen at cutover).
 - In Max's OWN Supabase, NOT the portal (use knowledge/metric tools, not query_portal_db): agent_knowledge, conversations, scheduled_tasks, metric_observations, setter_attributions.
 
@@ -3660,7 +3662,8 @@ function portalPoolFor(target) {
 }
 
 function portalQueryError(prefix, e, target) {
-  const hint = target === portalAccess.TEAM && portalAccess.isMissingObjectError(e) ? `\n${portalAccess.TEAM_MISSING_HINT}` : '';
+  const note = target === portalAccess.TEAM ? portalAccess.teamMissingHint(e) : '';
+  const hint = note ? `\n${note}` : '';
   return `${prefix}${e.message}${hint}`;
 }
 
@@ -4630,6 +4633,20 @@ function buildCloserAliasMap(rows) {
 function canonicalCloserId(map, id) {
   const key = String(id || '').trim().toLowerCase();
   return map[key] || key;
+}
+
+// Every call of a closer in a month, one row each, by the scorecard's own
+// rules (lib/closerCalls.js). The answer to "list my calls one by one", which
+// free SQL could not reach inside the tool-round cap (2026-10-03, 2026-11-07).
+async function getCloserCallsList(month, closerQuery) {
+  const err = ensurePortalPg(); if (err) return err;
+  if (!/^\d{4}-\d{2}$/.test(month || '')) return 'ERROR: month must be YYYY-MM, e.g. 2026-07.';
+  try {
+    const { rows } = await portalPg.query(closerCalls.CLOSER_CALLS_SQL, [month]);
+    return closerCalls.formatCloserCalls(rows, month, closerQuery);
+  } catch (e) {
+    return `closer_calls_list error: ${e.message}`;
+  }
 }
 
 async function getCloserMonthlyScorecard(month, closerQuery) {
@@ -8570,6 +8587,7 @@ const ALL_TOOLS = [
           { name: 'add_calendar_attendees',description: 'Add guests to an existing Google Calendar event and send them invite emails. Use for "add X to the meeting", "forward the invite to Y", or "invite them to tomorrow\'s huddle". Workflow: call get_calendar_events first to find the event ID by summary/date, then call this tool with that ID and the list of attendee emails. Google sends update emails automatically.',                                                                                                                input_schema: { type: 'object', properties: { eventId: { type: 'string', description: 'Google Calendar event ID (returned in square brackets by get_calendar_events).' }, attendees: { type: 'array', items: { type: 'string' }, description: 'Array of email addresses to add as guests.' } }, required: ['eventId','attendees'] } },
           { name: 'create_calendar_event', description: 'Create a new Google Calendar event on Ron\'s primary calendar and send invites to the attendees. Times must be ISO 8601 with timezone offset. Use only when no suitable existing event exists — prefer add_calendar_attendees for existing meetings.',                                                                                                                                                                                                                                    input_schema: { type: 'object', properties: { summary: { type: 'string', description: 'Event title.' }, startISO: { type: 'string', description: 'Start time, ISO 8601 with offset, e.g. 2026-04-24T10:00:00-06:00.' }, endISO: { type: 'string', description: 'End time, ISO 8601 with offset.' }, attendees: { type: 'array', items: { type: 'string' }, description: 'Attendee email addresses.' }, description: { type: 'string', description: 'Optional event description.' }, location: { type: 'string', description: 'Optional location or video link.' } }, required: ['summary','startISO','endISO'] } },
           { name: 'get_sales_intelligence', description: 'Query GHL-native RevOps sales data from Supabase (appointments + outcomes are truth since the 2026-07-23 GHL cutover; EOD self-reports retired; iClosed rows are frozen history). PROVENANCE (state this when asked, never invent people): GHL workflow webhooks POST to the dash.neurogrowth.io portal, which normalizes them into the revops_* tables; setter_claims/lead_posts are written by the ✋ claim flow in #ng-sales-goats — they ARE the channel data in structured form, so never recount from Slack messages. Use for: closer performance (Jose and Ron are the current closers; Jonathan Madriz departed 2026-07-19 and appears only in periods he worked — calls booked, show rate, sold, revenue, close rate from appointments + outcomes), setter performance (Sebastian is the only active setter; Oscar (departed 2026-10-31) and Josue appear in periods they set — calls booked, show rate, qualified attended calls from native setter attribution; Joseph, Debbanny and William (departed 2026-10-07) are historical and appear only in periods they worked), today\'s calls (with per-call setter — GHL records who booked each appointment), calls booked today (query "calls booked today" — authoritative BOOKED_CALLS_DATA block over the 9PM-to-9PM CR EOD window, the only correct source for the STRATEGY CALLS BOOKED section), prospect lookup by name, pipeline summary. Also "leads today" — authoritative count of new leads that arrived today and per-setter ownership (from lead_posts + setter_claims, NOT from Slack post text); always use this for the LEADS TODAY section instead of counting channel messages.', input_schema: { type: 'object', properties: { query: { type: 'string', description: 'Natural language query e.g. leads today, who booked the Andres Chavez call, how many calls today, close rate this month, Oscar bookings this week' } }, required: ['query'] } },
+          { name: 'closer_calls_list', description: "Every sales call assigned to a closer in one month, ONE ROW PER CALL: date and hour (Costa Rica), prospect name, company, email, and the result (showed and how it ended, no-show, rescheduled, pending). Same rules as closer_monthly_scorecard, so the number of rows equals that closer's calls_assigned. Use it whenever someone asks for their calls, leads or appointments 'one by one', 'la lista', 'cada uno', 'con sus datos', or which calls are still pending an outcome. Do NOT rebuild this list with query_portal_db. No amounts.", input_schema: { type: 'object', properties: { month: { type: 'string', description: 'YYYY-MM, Costa Rica calendar month.' }, closer: { type: 'string', description: "Part of the closer's email or name, e.g. 'jose'. Omit for every closer." } }, required: ['month'] } },
           { name: 'closer_monthly_scorecard', description: "Monthly per-closer scorecard from the shared closer_month_scorecard view — the SAME numbers as the portal page /admin/closer-scorecard, so never recompute month stats another way when asked for a closer's month. Returns calls assigned, outcomes logged, pending, showed, no-shows (a call cancelled and never rebooked counts as a no-show; a rescheduled call counts once, at its new time), qualified attended, won/lost/follow-up/DQ, show rate, close rate on shows, revenue, plus a REVI recording reality-check (calls that verifiably happened but were never logged, avg call score, no-show-vs-recording flags) and the month's unattributed outcomes. Months are America/Costa_Rica calendar months anchored on the call's scheduled time. When pending is high, always caveat that show/close rates are unreliable — pending does not mean the call didn't happen.", input_schema: { type: 'object', properties: { month: { type: 'string', description: "Month as YYYY-MM, e.g. 2026-07. For 'last month' compute from today's date in CR time." }, closer: { type: 'string', description: 'Optional closer email or name fragment (jose, ron, jonathan). Omit for all closers.' } }, required: ['month'] } },
           { name: 'log_call_outcome', description: "Log a sales-call outcome to the portal (revops_sales_outcomes) on EXPLICIT human instruction ONLY. Use when a closer or Ron states an outcome in their own words ('won 3500', 'that call was a no show', 'log Marco as lost') — typically replying to an outcome reminder/proposal DM. NEVER call this from your own inference, a REVI read, a transcript, or a report — if a human did not state the outcome in this conversation, do not call this tool. won REQUIRES revenue (the real closed amount; ask if not given — never guess). Writes are first-writer-wins: an existing outcome is never overwritten, the tool will tell you if one exists. Also promotes the prospect's pipeline status per the shared dash contract.", input_schema: { type: 'object', properties: { prospect: { type: 'string', description: 'Prospect email (preferred) or name fragment to find their appointment.' }, date: { type: 'string', description: 'Optional call date YYYY-MM-DD (CR time) to disambiguate when the prospect had multiple calls.' }, outcome: { type: 'string', enum: ['won', 'lost', 'follow_up', 'disqualified', 'no_show'], description: 'The outcome the human stated.' }, revenue: { type: 'number', description: 'Closed revenue in USD — required when outcome is won.' }, note: { type: 'string', description: 'Optional short context, e.g. who instructed it and why.' } }, required: ['prospect', 'outcome'] } },
           { name: 'create_notion_task',   description: 'Create a task in NeuroGrowth Notion. Operational/recurring tasks go to Operations Tracking. Project/strategic tasks go to Project Sprint Tracking.',                                                                                                                               input_schema: { type: 'object', properties: { title: { type: 'string' }, taskType: { type: 'string', description: 'operational (default) or project' }, priority: { type: 'string', description: 'P0 - Critical Customer Impact | P1 - High Business Impact | P2 - Growth & Scalability (default) | P3 - Strategic Initiatives' }, dueDate: { type: 'string', description: 'YYYY-MM-DD format (optional)' }, notes: { type: 'string', description: 'Additional context (optional)' }, customer: { type: 'string', description: 'Customer name (optional)' } }, required: ['title'] } },
@@ -8758,6 +8776,7 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
         else if (toolUse.name === 'create_calendar_event')  result = await createCalendarEvent(toolUse.input.summary, toolUse.input.startISO, toolUse.input.endISO, toolUse.input.attendees || [], toolUse.input.description || '', toolUse.input.location || '');
         else if (toolUse.name === 'get_sales_intelligence') result = await getSalesIntelligence(toolUse.input.query);
         else if (toolUse.name === 'closer_monthly_scorecard') result = await getCloserMonthlyScorecard(toolUse.input.month, toolUse.input.closer);
+        else if (toolUse.name === 'closer_calls_list')      result = await getCloserCallsList(toolUse.input.month, toolUse.input.closer);
         else if (toolUse.name === 'log_call_outcome')       result = await logCallOutcomeTool(toolUse.input);
         else if (toolUse.name === 'set_appointment_status') result = await setAppointmentStatusTool(toolUse.input);
         else if (toolUse.name === 'create_notion_task')     result = await createNotionTask(toolUse.input.title, toolUse.input.taskType || 'operational', toolUse.input.priority || 'P2 - Growth & Scalability', toolUse.input.dueDate, toolUse.input.notes, toolUse.input.customer);
@@ -8911,6 +8930,35 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
         response = nextResponse;
       }
 
+      // Round cap hit with a tool still pending, on a person's question: the old
+      // code fell through with no text, so the person got silence (lib/neverSilent.js).
+      // One last call with the tools switched off: what he found, or plainly what
+      // he could not get. A failure here leaves the empty reply to the handler's fallback.
+      if (interactive && neverSilent.needsWrapUp(response)) {
+        try {
+          const tWrap = Date.now();
+          const wrapped = await anthropic.messages.create({
+            model: loopModel,
+            thinking: THINKING_OFF,
+            max_tokens: 4096,
+            system: fullSystemPrompt,
+            messages: markCacheTail(neverSilent.buildWrapUpMessages(currentMessages)),
+            tools: toolsForRequest,
+            tool_choice: { type: 'none' },
+          });
+          logLlmFromAnthropicResponse(wrapped, Date.now() - tWrap, correlation_id, 'agent_loop_wrapup');
+          response = wrapped;
+        } catch (wrapErr) {
+          console.error(`callClaude (${loopSite}): wrap-up call at the round cap failed: ${wrapErr.message}`);
+        }
+        logActivity({ event_type: 'guard', event_source: 'internal', action: 'round_cap_wrapup', status: neverSilent.needsWrapUp(response) ? 'failed' : 'ok',
+          output: { rounds: MAX_TOOL_ROUNDS, tools_run: toolsRun, call_site: loopSite }, correlation_id });
+        recordBacklogItem({ kind: 'capability_gap', slug: maxBacklog.slugify('capability_gap', 'round-cap-before-answer'),
+          title: 'Me quedé sin pasos de búsqueda antes de poder responder',
+          summary: `Herramientas usadas: ${toolsRun.join(', ') || 'ninguna con resultado'}.`,
+          requested_by: userId || null, correlation_id, times: [new Date().toISOString()] });
+      }
+
       // finalTool never fired (model ended in text or exhausted rounds) — force the submission.
       // If the last response still has pending tool_use blocks (round cap hit), drop that turn:
       // appending it without tool_results would be an invalid message chain.
@@ -8974,6 +9022,24 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
     }
   }
   throw lastErr;
+}
+
+// A reply still empty after the retry, on a DM, a voice note or a mention: the
+// person gets a short line, and both turns are saved so their next message has
+// context. Before 2026-12-09 the handler returned without posting or saving, and
+// a follow-up "??" got the previous answer again (lib/neverSilent.js).
+async function answerEmptyReply({ userId, userText, post, channelId, threadTs, callSite, correlationId }) {
+  const text = neverSilent.emptyReplyFallback(userId === RON_SLACK_ID ? 'en' : 'es');
+  try {
+    await saveMessage(userId, 'user', userText || '');
+    await saveMessage(userId, 'assistant', text);
+  } catch (e) { console.error('answerEmptyReply: could not save the turns:', e.message); }
+  try { await post(text); } catch (e) { console.error('answerEmptyReply: could not post:', e.message); }
+  logActivity({ event_type: 'slack_message', event_source: 'slack', action: 'outbound', channel_id: channelId, thread_ts: threadTs, output: { text }, correlation_id: correlationId });
+  logActivity({ event_type: 'guard', event_source: 'internal', action: 'empty_reply_fallback', status: 'ok', call_site: callSite, correlation_id: correlationId });
+  recordBacklogItem({ kind: 'capability_gap', slug: maxBacklog.slugify('capability_gap', 'empty-reply-after-retry'),
+    title: 'No pude responder: la respuesta salió vacía dos veces',
+    summary: `Origen: ${callSite}.`, requested_by: userId || null, correlation_id: correlationId, times: [new Date().toISOString()] });
 }
 
 // ─── SLACK HELPERS ────────────────────────────────────────────────────────────
@@ -9528,7 +9594,11 @@ async function handleFileMessage(message, say, userId, threadReply = false) {
       history.push({ role: 'user', content: `[Voice note transcript]: ${transcript}` });
       let reply = await callClaude(history, 3, userId, correlation_id);
       if (!reply || !reply.trim()) { logActivity({ event_type: 'empty_reply_retry', event_source: 'internal', call_site: 'voice_dm', correlation_id }); reply = await callClaude(history, 2, userId, correlation_id); }
-      if (!reply || !reply.trim()) return;
+      if (!reply || !reply.trim()) {
+        await answerEmptyReply({ userId, userText: `[Voice note]: ${transcript}`, post: (t) => say(threadReply ? { text: t, thread_ts: message.thread_ts || message.ts } : t),
+          channelId: message.channel, threadTs: message.thread_ts, callSite: 'voice_dm', correlationId: correlation_id });
+        return;
+      }
       if (handleDraftReply(reply, userId, say, correlation_id, message.channel_type !== 'im')) return;
       await saveMessage(userId, 'user', `[Voice note]: ${transcript}`);
       await saveMessage(userId, 'assistant', reply);
@@ -9926,7 +9996,10 @@ slack.message(async ({ message, say }) => {
   try {
     let reply = await callClaude(history, 3, userId, correlation_id);
     if (!reply || !reply.trim()) { console.error('Empty reply, retrying for user:', userId); logActivity({ event_type: 'empty_reply_retry', event_source: 'internal', call_site: 'dm', correlation_id }); reply = await callClaude(history, 2, userId, correlation_id); }
-    if (!reply || !reply.trim()) return;
+    if (!reply || !reply.trim()) {
+      await answerEmptyReply({ userId, userText: message.text, post: dmSay, channelId: message.channel, threadTs: dmThreadTs, callSite: 'dm', correlationId: correlation_id });
+      return;
+    }
     if (handleDraftReply(reply, userId, say, correlation_id)) return;
     await saveMessage(userId, 'user', message.text);
     await saveMessage(userId, 'assistant', reply);
@@ -9983,7 +10056,11 @@ slack.event('app_mention', async ({ event, say }) => {
   try {
     let reply = await callClaude(history, 3, userId, mentionCid);
     if (!reply || !reply.trim()) { console.error('Empty reply on mention, retrying for user:', userId); logActivity({ event_type: 'empty_reply_retry', event_source: 'internal', call_site: 'mention', correlation_id: mentionCid }); reply = await callClaude(history, 2, userId, mentionCid); }
-    if (!reply || !reply.trim()) return;
+    if (!reply || !reply.trim()) {
+      await answerEmptyReply({ userId, userText: cleanText, post: (t) => say({ text: t, thread_ts: event.thread_ts || event.ts }),
+        channelId: event.channel, threadTs: event.thread_ts || event.ts, callSite: 'mention', correlationId: mentionCid });
+      return;
+    }
     if (handleDraftReply(reply, userId, say, mentionCid, true)) return;
     await saveMessage(userId, 'user', cleanText);
     await saveMessage(userId, 'assistant', reply);
