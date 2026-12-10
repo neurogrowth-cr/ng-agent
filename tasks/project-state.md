@@ -1668,3 +1668,10 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 
 ## 2026-12-09 (later): the seat watch DM also goes to Gerald
 - Ron: Gerald is Valeria's backup for Sales Navigator renewals. `SN_SEAT_DM_DEFAULT` now holds both ids, so each gets the same weekday DM. `SN_SEAT_WATCH_DM_TO` still overrides the list.
+
+## 2026-12-09: VoC reads a closer's own Fathom account (#619)
+- Ron's is the only paid Fathom seat since 2026-11-27; Jose records on his own account (jose.carranza@neurogrowth.io), which the team key cannot list, so his sales calls stopped reaching `marketing_voc` and the prospect-words transcript lookup.
+- `FATHOM_EXTRA_ACCOUNTS` on ng-pm-MAX (REVI's format, `owner-email:personal-key`): only owners in `CLOSER_SLACK` are read, without the Sales-team filter, keeping only that owner's recordings, merged once into the team listing. `fathomGetTranscriptSegments` tries those keys before the listing fallback. A failing personal key is logged and skipped.
+- **Not live until Ron sets the variable** with Jose's entry only. Until then behavior is unchanged.
+- Not covered: Jose's "Impromptu"-titled calls (before his calendar was connected, ~2026-12-02) still fail the VoC title filter.
+- Tests: `test/voc-extra-accounts.test.js`; suite green (117 files).
