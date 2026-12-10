@@ -290,6 +290,14 @@ check('all four stages are in scope', [S.INITIAL_CONTACT, S.STRIKE_1, S.STRIKE_2
   const SRC3 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
   check('index: the first send carries its error', /return \{ at, status: m\.status \|\| null, error: m\.error \|\| null \}/.test(SRC3), true);
 }
+// "backlog now" DM from Ron (2026-12-10).
+{
+  check('backlog now: exact phrases', ['backlog now', 'Backlog ahora', 'reactivación ahora', 'reactivacion now!', 'backlog now\n*Sent using* Claude'].map(br.isBacklogNowCommand), [true, true, true, true, true]);
+  check('backlog now: a sentence about it goes to the chat model', ['how is the backlog now', 'backlog', 'run backlog now please'].map(br.isBacklogNowCommand), [false, false, false]);
+  const SRC3 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  check('index: only Ron, top level, can trigger it', /userId === RON_SLACK_ID && !dmThreadTs && backlogReact\.isBacklogNowCommand\(message\.text\)/.test(SRC3), true);
+  check('index: cron and DM share one run guard', /if \(backlogReactRunning\) \{ console\.log/.test(SRC3) && /backlogReactRunning = true;\s*try \{ return await runBacklogReactivationOnce/.test(SRC3), true);
+}
 // Daily cap counts tagged leads only (2026-12-01: held leads ate the cap, 150 fell to 49).
 (async () => {
   const cands = Array.from({ length: 300 }, (_, i) => ({ id: i, kind: i % 3 === 0 ? 'hold' : 'tag' }));
