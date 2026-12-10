@@ -143,6 +143,7 @@ const portalPg = process.env.PORTAL_READONLY_DATABASE_URL
 const portalAccess = require('./lib/portalAccess');
 const neverSilent = require('./lib/neverSilent');
 const closerCalls = require('./lib/closerCalls');
+const prospectNote = require('./lib/prospectNote');
 const teamPortalPg = process.env.ASK_READONLY_DATABASE_URL
   ? new Pool({
       connectionString: process.env.ASK_READONLY_DATABASE_URL,
@@ -3752,6 +3753,8 @@ const PORTAL_WRITE_WHITELIST = {
 };
 
 async function updatePortalRecord(table, id, fields) {
+  if (table === 'revops_prospects')
+    return 'Write blocked: sales prospects are not edited in the portal. For a note on a prospect use add_prospect_note (it saves the note on the GHL contact); for the result of a call use log_call_outcome.';
   if (!PORTAL_WRITE_WHITELIST[table])
     return `Write blocked: table "${table}" is not on the write whitelist. Allowed: ${Object.keys(PORTAL_WRITE_WHITELIST).join(', ')}`;
   const allowed  = PORTAL_WRITE_WHITELIST[table];
@@ -8589,6 +8592,7 @@ const ALL_TOOLS = [
           { name: 'get_sales_intelligence', description: 'Query GHL-native RevOps sales data from Supabase (appointments + outcomes are truth since the 2026-07-23 GHL cutover; EOD self-reports retired; iClosed rows are frozen history). PROVENANCE (state this when asked, never invent people): GHL workflow webhooks POST to the dash.neurogrowth.io portal, which normalizes them into the revops_* tables; setter_claims/lead_posts are written by the ✋ claim flow in #ng-sales-goats — they ARE the channel data in structured form, so never recount from Slack messages. Use for: closer performance (Jose and Ron are the current closers; Jonathan Madriz departed 2026-07-19 and appears only in periods he worked — calls booked, show rate, sold, revenue, close rate from appointments + outcomes), setter performance (Sebastian is the only active setter; Oscar (departed 2026-10-31) and Josue appear in periods they set — calls booked, show rate, qualified attended calls from native setter attribution; Joseph, Debbanny and William (departed 2026-10-07) are historical and appear only in periods they worked), today\'s calls (with per-call setter — GHL records who booked each appointment), calls booked today (query "calls booked today" — authoritative BOOKED_CALLS_DATA block over the 9PM-to-9PM CR EOD window, the only correct source for the STRATEGY CALLS BOOKED section), prospect lookup by name, pipeline summary. Also "leads today" — authoritative count of new leads that arrived today and per-setter ownership (from lead_posts + setter_claims, NOT from Slack post text); always use this for the LEADS TODAY section instead of counting channel messages.', input_schema: { type: 'object', properties: { query: { type: 'string', description: 'Natural language query e.g. leads today, who booked the Andres Chavez call, how many calls today, close rate this month, Oscar bookings this week' } }, required: ['query'] } },
           { name: 'closer_calls_list', description: "Every sales call assigned to a closer in one month, ONE ROW PER CALL: date and hour (Costa Rica), prospect name, company, email, and the result (showed and how it ended, no-show, rescheduled, pending). Same rules as closer_monthly_scorecard, so the number of rows equals that closer's calls_assigned. Use it whenever someone asks for their calls, leads or appointments 'one by one', 'la lista', 'cada uno', 'con sus datos', or which calls are still pending an outcome. Do NOT rebuild this list with query_portal_db. No amounts.", input_schema: { type: 'object', properties: { month: { type: 'string', description: 'YYYY-MM, Costa Rica calendar month.' }, closer: { type: 'string', description: "Part of the closer's email or name, e.g. 'jose'. Omit for every closer." } }, required: ['month'] } },
           { name: 'closer_monthly_scorecard', description: "Monthly per-closer scorecard from the shared closer_month_scorecard view — the SAME numbers as the portal page /admin/closer-scorecard, so never recompute month stats another way when asked for a closer's month. Returns calls assigned, outcomes logged, pending, showed, no-shows (a call cancelled and never rebooked counts as a no-show; a rescheduled call counts once, at its new time), qualified attended, won/lost/follow-up/DQ, show rate, close rate on shows, revenue, plus a REVI recording reality-check (calls that verifiably happened but were never logged, avg call score, no-show-vs-recording flags) and the month's unattributed outcomes. Months are America/Costa_Rica calendar months anchored on the call's scheduled time. When pending is high, always caveat that show/close rates are unreliable — pending does not mean the call didn't happen.", input_schema: { type: 'object', properties: { month: { type: 'string', description: "Month as YYYY-MM, e.g. 2026-07. For 'last month' compute from today's date in CR time." }, closer: { type: 'string', description: 'Optional closer email or name fragment (jose, ron, jonathan). Omit for all closers.' } }, required: ['month'] } },
+          { name: 'add_prospect_note', description: "Save a note on a SALES PROSPECT (a lead of the sales team, not a client). It is written on the prospect's GHL contact, signed with the name of who asked, where the closer and the setter read the contact's history. Use it when someone says 'pon en notas', 'agrega una nota', 'anota que...' about a lead or a call. Keep the person's words and facts; do not add anything they did not say. If several prospects match it saves NOTHING and returns them: ask which one. Only say the note was saved when the result starts with 'Saved'. For the result of a call use log_call_outcome; for a client's notes use update_portal_record.", input_schema: { type: 'object', properties: { prospect: { type: 'string', description: "The prospect's name or email." }, note: { type: 'string', description: 'The note to save, in the language the person used.' } }, required: ['prospect', 'note'] } },
           { name: 'log_call_outcome', description: "Log a sales-call outcome to the portal (revops_sales_outcomes) on EXPLICIT human instruction ONLY. Use when a closer or Ron states an outcome in their own words ('won 3500', 'that call was a no show', 'log Marco as lost') — typically replying to an outcome reminder/proposal DM. NEVER call this from your own inference, a REVI read, a transcript, or a report — if a human did not state the outcome in this conversation, do not call this tool. won REQUIRES revenue (the real closed amount; ask if not given — never guess). Writes are first-writer-wins: an existing outcome is never overwritten, the tool will tell you if one exists. Also promotes the prospect's pipeline status per the shared dash contract.", input_schema: { type: 'object', properties: { prospect: { type: 'string', description: 'Prospect email (preferred) or name fragment to find their appointment.' }, date: { type: 'string', description: 'Optional call date YYYY-MM-DD (CR time) to disambiguate when the prospect had multiple calls.' }, outcome: { type: 'string', enum: ['won', 'lost', 'follow_up', 'disqualified', 'no_show'], description: 'The outcome the human stated.' }, revenue: { type: 'number', description: 'Closed revenue in USD — required when outcome is won.' }, note: { type: 'string', description: 'Optional short context, e.g. who instructed it and why.' } }, required: ['prospect', 'outcome'] } },
           { name: 'create_notion_task',   description: 'Create a task in NeuroGrowth Notion. Operational/recurring tasks go to Operations Tracking. Project/strategic tasks go to Project Sprint Tracking.',                                                                                                                               input_schema: { type: 'object', properties: { title: { type: 'string' }, taskType: { type: 'string', description: 'operational (default) or project' }, priority: { type: 'string', description: 'P0 - Critical Customer Impact | P1 - High Business Impact | P2 - Growth & Scalability (default) | P3 - Strategic Initiatives' }, dueDate: { type: 'string', description: 'YYYY-MM-DD format (optional)' }, notes: { type: 'string', description: 'Additional context (optional)' }, customer: { type: 'string', description: 'Customer name (optional)' } }, required: ['title'] } },
           { name: 'create_scheduled_task',description: 'Create a new recurring scheduled task that Max will run automatically.',                  input_schema: { type: 'object', properties: { name: { type: 'string', description: 'Short name for the task' }, schedule: { type: 'string', description: 'Natural language schedule e.g. every Monday at 9am' }, prompt: { type: 'string', description: 'The instruction Max will execute at each scheduled run' }, channel: { type: 'string', description: 'Slack channel to post results to' } }, required: ['name','schedule','prompt'] } },
@@ -8778,6 +8782,7 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
         else if (toolUse.name === 'closer_monthly_scorecard') result = await getCloserMonthlyScorecard(toolUse.input.month, toolUse.input.closer);
         else if (toolUse.name === 'closer_calls_list')      result = await getCloserCallsList(toolUse.input.month, toolUse.input.closer);
         else if (toolUse.name === 'log_call_outcome')       result = await logCallOutcomeTool(toolUse.input);
+        else if (toolUse.name === 'add_prospect_note')      result = await addProspectNoteTool(toolUse.input, userId);
         else if (toolUse.name === 'set_appointment_status') result = await setAppointmentStatusTool(toolUse.input);
         else if (toolUse.name === 'create_notion_task')     result = await createNotionTask(toolUse.input.title, toolUse.input.taskType || 'operational', toolUse.input.priority || 'P2 - Growth & Scalability', toolUse.input.dueDate, toolUse.input.notes, toolUse.input.customer);
         else if (toolUse.name === 'create_scheduled_task')  result = await createScheduledTask(toolUse.input.name, toolUse.input.schedule, toolUse.input.prompt, toolUse.input.channel, userId);
@@ -12264,6 +12269,53 @@ async function logOutcomeToPortal({ appointmentId, outcome, source, notes, close
   } finally {
     client.release();
   }
+}
+
+// A note a team member dictates about a sales prospect, saved on the prospect's
+// GHL contact and signed with who asked (lib/prospectNote.js). The prospect is
+// found in the portal (read-only); the only write is the GHL note.
+async function addProspectNoteTool({ prospect, note }, userId) {
+  if (!portalPg) return 'Portal read-only DB not configured. Set PORTAL_READONLY_DATABASE_URL in .env.';
+  const text = prospectNote.cleanNote(note);
+  if (!text) return 'ERROR: note is required (the text to save). Nothing was saved.';
+  const frag = String(prospect || '').trim().toLowerCase();
+  if (!frag) return 'ERROR: prospect (name or email) is required. Nothing was saved.';
+  let rows;
+  try {
+    ({ rows } = await portalPg.query(
+      `SELECT p.id, p.full_name, p.email, p.company, p.ghl_contact_id,
+              (SELECT max(a.scheduled_start) FROM revops_appointments a WHERE a.prospect_id = p.id) AS last_call
+         FROM revops_prospects p
+        WHERE p.merged_into_prospect_id IS NULL
+          AND (lower(coalesce(p.email, '')) LIKE $1 OR lower(p.full_name) LIKE $1)
+        ORDER BY last_call DESC NULLS LAST, p.updated_at DESC
+        LIMIT 6`,
+      [`%${frag}%`]
+    ));
+  } catch (e) {
+    return `Nothing saved: could not look up the prospect (${e.message}).`;
+  }
+  const pick = prospectNote.pickProspect(rows, frag);
+  if (pick.none) return `Nothing saved: no prospect found for "${prospect}". Check the name, or ask for the email.`;
+  if (pick.ambiguous) {
+    return `Nothing saved yet: ${pick.ambiguous.length} prospects match "${prospect}". Ask which one (the email settles it):\n${pick.ambiguous.map(prospectNote.describeProspect).join('\n')}`;
+  }
+  const p = pick.match;
+  const contactId = p.ghl_contact_id || await ghlFindContactByEmail(p.email);
+  if (!contactId) return `Nothing saved: ${p.full_name} has no GHL contact on file, so there is nowhere to put the note. Tell the person to add it in GHL by hand.`;
+  const member = userId ? getMemberContext(userId) : null;
+  const author = member && member.name !== 'Team Member' ? member.name : '';
+  try {
+    const res = await ghlFetch(`https://services.leadconnectorhq.com/contacts/${contactId}/notes`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${process.env.GHL_API_KEY}`, 'Version': '2021-07-28', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: prospectNote.buildNoteBody({ author, note: text }) }),
+    }, { label: `prospect note ${contactId}` });
+    if (!res.ok) return `Nothing saved: GHL refused the note (HTTP ${res.status}). Tell the person it was not saved.`;
+  } catch (e) {
+    return `Nothing saved: the note did not reach GHL (${e.message}). Tell the person it was not saved.`;
+  }
+  return `Saved on the GHL contact of ${p.full_name}${p.email ? ` <${p.email}>` : ''}, signed "${author || 'el equipo'} vía Max". Note saved: "${text.slice(0, 300)}"`;
 }
 
 // Agent-tool wrapper: resolve a prospect to their appointment, then write the
