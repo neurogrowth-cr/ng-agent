@@ -20779,7 +20779,7 @@ cron.schedule('0 8 * * 1,4', wrapCronJob('runLicenseRosterReport', async (c) => 
 // Ron and Valeria, 2026-12-08: a Sales Navigator seat lasts 27 days and is
 // renewed by hand from the provider's Google Sheet, which only grows, so seats
 // lapsed unseen. Recipe: ~/automations/ops/recipes/sales-nav-seat-watch.md.
-// Weekdays 08:10 CR: a DM to the person who renews seats, only when there is
+// Weekdays 08:10 CR: a DM to Valeria and to Gerald, her backup, only when there is
 // something to request, activate or fix that day. Mondays and Thursdays the
 // same run also posts the full board in OPS_BRIEF_CHANNEL (no activation links
 // in a channel). Read-only on the sheet (Max's Google login) and on portalPg;
@@ -20790,7 +20790,9 @@ cron.schedule('0 8 * * 1,4', wrapCronJob('runLicenseRosterReport', async (c) => 
 // separated) and SN_SEAT_WATCH_TO (channel or user id) reroute the two posts;
 // SN_SEAT_SHEET_ID points at another sheet.
 const salesNavSeats = require('./lib/salesNavSeats');
-const SN_SEAT_DM_DEFAULT = 'U09Q3BXJ18B'; // Valeria Rosales, fulfillment
+// Valeria Rosales (fulfillment, renews the seats) and Gerald Arias as her
+// backup (Ron, 2026-12-09): both get the same DM.
+const SN_SEAT_DM_DEFAULT = 'U09Q3BXJ18B,U0BAAC0KS82';
 async function runSalesNavSeatWatch(correlationId, { now = new Date() } = {}) {
   if (String(process.env.SN_SEAT_WATCH || '') === 'off') return;
   if (!portalPg) throw new Error('PORTAL_READONLY_DATABASE_URL is not set; Sales Navigator seat watch skipped');
