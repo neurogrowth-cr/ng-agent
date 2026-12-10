@@ -1700,3 +1700,6 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 
 ## 2026-12-10 (later): the seat watch reads a comments column
 - Ron will ask Valeria to add a comments column to the license sheet, to say why a seat is blocked. `lib/salesNavSeats.js` reads an optional column headed Comments, Comentarios, Notas, Notes or Observaciones and shows the latest row's text on that person's line (`nota: "..."`, one line, 160 characters, Slack markup removed) in the DM, the board and both escalation messages. A sheet without the column reads as before. A note does not change any state or stop an escalation.
+
+## 2026-12-10 (later): a note in the sheet pauses the escalation
+- Ron: yes, a comment on a seat pauses its escalation. A seat whose latest row has a note in the comments column skips the channel post and the second DM; it stays in the daily DM with the note. Deleting the note puts it back. The run logs `on_hold_by_note`. Valeria was asked by DM to add the column (after checking with the vendor) and to note Emmis Capital and Cosiba.

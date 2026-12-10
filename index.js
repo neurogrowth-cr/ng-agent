@@ -20915,10 +20915,12 @@ async function runSalesNavSeatWatch(correlationId, { now = new Date() } = {}) {
   // Escalation. `escalated` carries every key this cron has ever escalated
   // that is still open, so the next run reads it back and stays quiet.
   let escalated = [];
+  let onHold = 0;
   let escalationError = null;
   try {
     const seen = await salesNavSeats.readEscalatedKeys(portalPg);
     const esc = salesNavSeats.seatEscalations(summary, seen);
+    onHold = esc.onHold.length;
     escalated = [...esc.channelKeys.filter((k) => seen.has(k)), ...esc.secondKeys.filter((k) => seen.has(k))];
     if (esc.newChannel.length) {
       const text = salesNavSeats.formatSeatEscalation(summary, esc.channel, dmTargets, sheetId);
@@ -20945,7 +20947,7 @@ async function runSalesNavSeatWatch(correlationId, { now = new Date() } = {}) {
   }
   // Logged even when the escalation failed, so what did go out is on record.
   logActivity({ event_type: 'report', event_source: 'cron', action: 'runSalesNavSeatWatch', status: 'ok',
-    output: { dm_sent: sent.dm, board_posted: sent.board, escalation_posted: sent.escalation, second_dm_sent: sent.second,
+    output: { dm_sent: sent.dm, board_posted: sent.board, escalation_posted: sent.escalation, second_dm_sent: sent.second, on_hold_by_note: onHold,
       escalated, ...summary.totals }, correlation_id: correlationId });
   if (escalationError) await fail('escalation', [escalationError.message]);
 }
