@@ -1703,3 +1703,8 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 
 ## 2026-12-10 (later): a note in the sheet pauses the escalation
 - Ron: yes, a comment on a seat pauses its escalation. A seat whose latest row has a note in the comments column skips the channel post and the second DM; it stays in the daily DM with the note. Deleting the note puts it back. The run logs `on_hold_by_note`. Valeria was asked by DM to add the column (after checking with the vendor) and to note Emmis Capital and Cosiba.
+
+## 2026-12-14: 340 unreachable no-phone cards closed, 7 put on the email track
+- Read 12-12 (read-only): 416 open Initial Contact to Strike 3 cards had no phone and were outside the backlog campaign (Instagram 355, Facebook 53). 68 still active (moved in 14 days or the lead wrote in 7), 8 had an email, 44 had the lead's message last with nobody answering (15 to 185 days ago, Meta window closed), 296 had ours last with the window closed (29 never wrote).
+- Ron's go 12-14 ("Yes, do both"), every card re-read first: the 340 (44 + 296) got the tag `cerrado-sin-contacto` and the Lost STAGE (status open, as Max does, so the Generic Lost workflow does not fire); 340 closed, 0 failed, 10 spot-checked. 7 of the 8 email leads got `reactivacion-email` and Email 1 went out (7 of 7 found); the 8th now carries `cliente` and was skipped. These 7 are not in a `backlog_react_run` row, so Max's email health and fallback do not see them; the workflow closes them as usual.
+- Cause: leads arriving by Instagram or Messenger were never asked for a phone or email while the window was open. The guardian's first job on Instagram is now to get WhatsApp or email.
