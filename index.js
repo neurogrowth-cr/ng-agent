@@ -19838,7 +19838,7 @@ async function checkAxonCronWatch(w) {
     logActivity({ event_type: w.eventType, event_source: 'cron', action: event.action, status: 'ok', metadata: { beat_key: event.beat_key } });
   }
   for (const text of posts) {
-    await slack.client.chat.postMessage({ channel: AXON_OPS_CHANNEL, text }).catch((e) => console.error(`[${w.tag}] channel post failed:`, e.message));
+    await slack.client.chat.postMessage({ channel: w.channel || AXON_OPS_CHANNEL, text }).catch((e) => console.error(`[${w.tag}] channel post failed:`, e.message));
     await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text }).catch((e) => console.error(`[${w.tag}] Ron DM failed:`, e.message));
   }
 }
@@ -19854,6 +19854,21 @@ function checkAxonProspReader() {
   return checkAxonCronWatch({
     tag: 'axon-prosp-reader', eventType: 'axon_prosp_reader_watch', killSwitch: 'AXON_PROSP_READER_CHECK',
     beatId: axonHealthLib.PROSP_READER_BEAT_ID, classify: axonHealthLib.classifyProspReader, step: axonHealthLib.stepProspReaderWatch,
+  });
+}
+
+// Campaign verdicts liveness (same poll). AXON's `campaign_verdicts` cron
+// (07:45 Costa Rica, Monday to Friday) stamps id 'cron:campaign_verdicts'
+// after a good run. No beat today by 08:15 on a weekday posts once that day to
+// #ng-fullfillment-ops (OPS_CHANNEL, where the fulfillment team reads the
+// verdicts since 2026-12-14) and to Ron; a newer beat posts the recovery. Rows
+// in agent_activity are axon_verdicts_watch. Recipe:
+// automations/ops/recipes/campaign-verdicts-shadow.md ("Watched by").
+// Kill switch: AXON_VERDICTS_WATCH_CHECK=off.
+function checkAxonVerdictsWatch() {
+  return checkAxonCronWatch({
+    tag: 'axon-verdicts-watch', eventType: 'axon_verdicts_watch', killSwitch: 'AXON_VERDICTS_WATCH_CHECK', channel: OPS_CHANNEL,
+    beatId: axonHealthLib.VERDICTS_BEAT_ID, classify: axonHealthLib.classifyCampaignVerdicts, step: axonHealthLib.stepVerdictsWatch,
   });
 }
 
@@ -20413,14 +20428,17 @@ console.log(`Registered static cron: alert first look on vendor emails (10 7-19 
 // AXON's heartbeat lives in Supabase, not Make, so this watch must not depend on
 // MAKE_API_TOKEN. It used to sit inside the block above and would have stopped
 // silently if that token were ever unset.
-// The same poll also checks that AXON's inbox watch cron and its Prosp reader
-// cron still run. Each check runs even when another one throws.
+// The same poll also checks that AXON's inbox watch cron, its Prosp reader
+// cron and its campaign verdicts cron still run. Each check runs even when
+// another one throws.
 cron.schedule('*/10 * * * *', wrapCronJob('checkAxonHealth', async () => {
   try { await checkAxonHealth(); } finally {
-    try { await checkAxonInboxWatch(); } finally { await checkAxonProspReader(); }
+    try { await checkAxonInboxWatch(); } finally {
+      try { await checkAxonProspReader(); } finally { await checkAxonVerdictsWatch(); }
+    }
   }
 }), { timezone: 'America/Costa_Rica' });
-console.log('Registered static cron: AXON heartbeat watch + inbox watch and Prosp reader liveness (*/10 * * * *)');
+console.log('Registered static cron: AXON heartbeat watch + inbox watch, Prosp reader and campaign verdicts liveness (*/10 * * * *)');
 
 // ─── KAI HEALTH WATCH ────────────────────────────────────────────────────────
 // Kai (ng-automation, the LinkedIn reply agent) had no watcher at all until
