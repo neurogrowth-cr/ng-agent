@@ -4,6 +4,7 @@ const leadVolume = require('./lib/leadVolume');
 const leadPostHeal = require('./lib/leadPostHeal');
 const firstTouchAdLib = require('./lib/firstTouchAd');
 const adAttribution = require('./lib/adAttribution');
+const outcomeList = require('./lib/outcomeList');
 const hotReplies = require('./lib/hotReplies');
 const axonHealthLib = require('./lib/axonHealth');
 const { excludeDemo, isDemoRecord, notDemoDashboard, DEMO_PROMPT_NOTE } = require('./lib/demoClient');
@@ -11438,20 +11439,25 @@ const EMOJI_TO_OUTCOME = {
 function parseOutcomeReply(text) {
   const t = String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
   if (!t || t.length > 80) return null; // long texts are conversation, not commands
-  const won = t.match(/^won\b[\s:$]*([\d.,]+)?\s*(k)?\s*$/i);
+  // Spanish words since the morning list went out in Spanish (2026-12-14):
+  // the card tells Jose to type `ganado 5000`. The lookahead stands in for \b,
+  // which never matches after an accented letter.
+  const won = t.match(/^(?:won|ganad[oa]|gan[eé]|cerr[oó]|cerrad[oa])(?=$|[\s:$\d])[\s:$]*([\d.,]+)?\s*(k)?\s*$/i);
   if (won) {
     let revenue = null;
     if (won[1]) {
-      revenue = Number(won[1].replace(/,/g, ''));
+      // "5.000" is five thousand in Spanish; "3.5k" stays three and a half thousand.
+      const digits = !won[2] && /^\d{1,3}(\.\d{3})+$/.test(won[1]) ? won[1].replace(/\./g, '') : won[1].replace(/,/g, '');
+      revenue = Number(digits);
       if (won[2]) revenue *= 1000;
       if (!Number.isFinite(revenue) || revenue <= 0) revenue = null;
     }
     return { outcome: 'won', revenue };
   }
-  if (/^(open deal|follow ?up|nurture)$/.test(t))            return { outcome: 'follow_up', revenue: null };
-  if (/^(no ?fit|dq|disqualified?|lost ?\/ ?no ?fit)$/.test(t)) return { outcome: 'disqualified', revenue: null };
-  if (/^(no ?-?show(ed)?)$/.test(t))                          return { outcome: 'no_show', revenue: null };
-  if (/^lost$/.test(t))                                       return { outcome: 'lost', revenue: null };
+  if (/^(open deal|follow ?up|nurture|seguimiento)$/.test(t)) return { outcome: 'follow_up', revenue: null };
+  if (/^(no ?fit|dq|disqualified?|lost ?\/ ?no ?fit|no ?califica|perdid[oa] ?\/ ?no ?califica)$/.test(t)) return { outcome: 'disqualified', revenue: null };
+  if (/^(no ?-?show(ed)?|no ?se ?present[oó])$/.test(t))   return { outcome: 'no_show', revenue: null };
+  if (/^(lost|perdid[oa])$/.test(t))                          return { outcome: 'lost', revenue: null };
   return null;
 }
 
@@ -13611,26 +13617,28 @@ async function shouldReopenConfirmedCard(appointmentId) {
   }
 }
 
-// Fires 9 PM CR every day. DMs the owning closer for any call from earlier
-// the same day (1h buffer so an in-progress call isn't flagged) that still
-// has no outcome logged in GHL, so it can be logged same day or first thing
-// next morning. Re-nudges daily (de-duped via agent_knowledge) and escalates
-// to Ron once unlogged 3+ days despite reminders. Every unlogged call now
-// gets its OWN card carrying Max's read of the REVI evidence, phrased in the
-// GHL stage names the closer would set by hand: ✅ logs the proposal and
-// moves the opportunity, a text reply corrects it. Facts auto-surface;
-// judgments always get a human ✅.
+// Fires 9 AM CR every day: the morning outcome list (Ron, 2026-12-14). Every
+// call from before the run (1h buffer so an in-progress call isn't flagged)
+// that still has no outcome gets ONE message in the owning closer's DM, under
+// a short header, with the outcome reactions already on it: one tap logs that
+// call and moves its GHL card, a reply in its thread corrects it or logs a
+// win with the amount. Yesterday's open cards and header are deleted first,
+// so the DM only ever shows what is still open (logged cards keep their ✅).
+// Spanish for the team, English for Ron (lib/outcomeList.js). Ron's list is
+// his own calls plus one line per other closer with calls 3+ days unlogged;
+// that line replaces the old nightly escalation. Until 2026-12-14 this ran at
+// 9 PM: one card per call bumped in its thread, then a nightly English text
+// list that could not be tapped, and 24 calls still went unanswered.
 // opts exist for the one-shot drain below (runOutcomeCardsOnceIfRequested) and
-// default to exactly the nightly cron's behavior:
+// default to exactly the daily cron's behavior:
 //   onlyClosers     lowercased closer ids to include (null = everyone)
-//   perCloserCap    new cards per closer this run (nightly burst guard = 5)
-//   skipEscalation  leave Ron's 3-day escalation to the nightly run, so a manual
-//                   drain on the same day does not escalate the same calls twice
+//   perCloserCap    cards per closer this run (daily cap = outcomeList.LIST_CAP)
+//   skipEscalation  leave Ron's other-closer lines to the daily run, so a manual
+//                   drain on the same day does not report the same calls twice
 // Reminder cadence. Pure, extracted by test/outcome-reminder-window.test.js.
-// Fresh calls (up to 14 days old) are asked about every night, as before.
-// Older ones never stop, but drop to once a week (Monday night CR): the same
-// stale list every night is how a reminder stops being read, and Ron's
-// escalation would repeat it nightly too.
+// Fresh calls (up to 14 days old) are asked about every day.
+// Older ones never stop, but drop to once a week (Monday CR): the same stale
+// list every day is how a reminder stops being read.
 const OUTCOME_REMINDER_WINDOW_DAYS = 90;
 const OUTCOME_REMINDER_NIGHTLY_DAYS = 14;
 function isOutcomeReminderDueTonight(scheduledStartMs, nowMs, crWeekday, includeAll = false) {
@@ -13726,15 +13734,11 @@ async function runUnloggedOutcomeReminders(_correlationId, opts = {}) {
       unlogged.map(a => (a.prospect?.email || '')),
     );
 
-    // DM each closer: pre-filled proposal per recording-verified call (capped),
-    // then the classic aggregate list for the rest ────────────────────────────
-    const PROPOSALS_PER_CLOSER_PER_RUN = typeof opts.perCloserCap === 'number' && opts.perCloserCap > 0
-      ? opts.perCloserCap : 5;
-    // After this many days a card stops being bumped in-thread; Ron's 3-day
-    // escalation has already fired by then, so continuing to poke the closer
-    // adds noise without adding pressure.
-    const OUTCOME_CARD_MAX_BUMPS = 4;
+    // Pass 1: every call's card state, no Slack writes yet. Reading all of it
+    // first is what lets Ron's header, posted above his cards, already know
+    // which calls were reopened and so stay out of his other-closer lines.
     const unmappedClosers = {};
+    const lists = []; // { closerEmail, slackId, lang, entries }
     for (const [closerEmail, entries] of Object.entries(unloggedByCloser)) {
       const slackId = CLOSER_SLACK[closerEmail] || CLOSER_SLACK[(closerEmail || '').toLowerCase()];
       if (!slackId) {
@@ -13742,61 +13746,100 @@ async function runUnloggedOutcomeReminders(_correlationId, opts = {}) {
         unmappedClosers[closerEmail] = (unmappedClosers[closerEmail] || 0) + entries.length;
         continue;
       }
-      const closerName = resolveSalesMember(closerEmail);
-      const firstName  = (typeof closerName === 'string' ? closerName : '').split(' ')[0] || 'there';
-
-      let proposalsSent = 0;
-      const aggregate = []; // entries that get (or stay on) the classic list
-
+      const open = [];
       for (const entry of entries) {
         const { appt } = entry;
-        const email = (appt.prospect?.email || '').toLowerCase();
         const pName = appt.prospect?.full_name || 'Unknown';
-        const proposalKey = `outcome-proposal:${appt.id}`;
-
-        // One card per appointment, ever. A still-open card gets BUMPED in its
-        // own thread rather than re-DM'd — a fresh DM every afternoon is how a
-        // reminder reaches "nudged 14×" and stops being read.
         const { data: sentBefore } = await supabase
-          .from('agent_knowledge').select('value').eq('key', proposalKey).limit(1);
+          .from('agent_knowledge').select('value').eq('key', `outcome-proposal:${appt.id}`).limit(1);
         const prior = sentBefore && sentBefore.length ? String(sentBefore[0].value || '').split('|') : null;
         let reopened = null; // { date } when a confirmed card lost its outcome row
         if (prior && prior[0] === 'confirmed' && await shouldReopenConfirmedCard(appt.id)) {
           // Fresh card, fresh clock: this is a first ask about the moved call,
-          // so "nudged 14x" would be a false claim and an escalation to Ron
-          // tonight would blame the closer for something dash cleared.
+          // and counting it toward Ron's 3-day lines would blame the closer
+          // for something dash cleared.
           reopened = { date: prior[1] || null };
           entry.count = 1;
           reopenedIds.add(appt.id);
           await upsertKnowledge('process', `outcome-reminder:${appt.id}`, `${todayISO}|1`, 'outcome-reminder');
           console.log(`Outcome card for ${pName} (${appt.id}) was confirmed ${prior[1] || '?'} but its outcome row is gone, reopening.`);
         }
-        if (prior && !reopened) {
-          const [state, , cardChannel, cardTs] = prior;
-          const stillOpen = state === 'proposed';
-          if (stillOpen && cardChannel && cardTs && entry.count <= OUTCOME_CARD_MAX_BUMPS) {
-            try {
-              await slack.client.chat.postMessage({
-                channel: cardChannel,
-                thread_ts: cardTs,
-                text: `⏳ Still open — day ${entry.daysSinceFirst || 1}. Tap an action above and I'll log it plus move the GHL card.`,
-              });
-            } catch (bumpErr) {
-              console.error(`Outcome card bump for ${pName} failed:`, bumpErr.message);
-            }
-          } else if (stillOpen) {
-            aggregate.push({ ...entry, proposalPending: true });
-          }
-          continue;
-        }
+        const [state, , cardChannel, cardTs] = prior || [];
+        // ❌ on a card means "nothing to log here": that call is never asked
+        // about again. A confirmed card whose row still exists was logged
+        // between the outcome read above and now.
+        if (!reopened && (state === 'dismissed' || state === 'confirmed')) continue;
+        entry.reopened = reopened;
+        // The card this morning's replaces. Cards from before 2026-12-14
+        // stored the user id, not the DM channel; pass 2 resolves that.
+        entry.oldCard = state === 'proposed' && cardTs ? { channel: cardChannel || null, ts: cardTs } : null;
+        open.push(entry);
+      }
+      lists.push({ closerEmail, slackId, lang: outcomeList.listLang(slackId, RON_SLACK_ID), entries: open });
+    }
 
-        // Every unlogged call earns a card now. Previously a card required a
-        // matched recording AND a deal_outcome in {stall, lost, won}, which is
-        // why calls like Aura Bonilla's (deal_outcome `pending`, deposit agreed
-        // on the call) only ever appeared as a bullet in a flat list.
-        if (proposalsSent >= PROPOSALS_PER_CLOSER_PER_RUN) {
-          aggregate.push(entry);
-          continue;
+    // Ron's lines about the other closers: calls 3+ days unlogged, reopened
+    // ones left out. His own calls are cards in his list, not lines.
+    const dueEscalations = escalations.filter(e => !reopenedIds.has(e.appt.id));
+    const othersRaw = [];
+    if (!opts.skipEscalation) {
+      dueEscalations.forEach(({ appt, closerName }) => {
+        const sid = CLOSER_SLACK[appt.closer_id] || CLOSER_SLACK[(appt.closer_id || '').toLowerCase()];
+        if (sid !== RON_SLACK_ID) othersRaw.push({ closerName, scheduledStart: appt.scheduled_start });
+      });
+    }
+    const others = outcomeList.othersSummary(othersRaw);
+    if (others.length && !lists.some(l => l.slackId === RON_SLACK_ID)) {
+      lists.push({ closerEmail: null, slackId: RON_SLACK_ID, lang: 'en', entries: [] });
+    }
+
+    // Pass 2: per closer, the header, then one card per call, oldest first.
+    const listCap = typeof opts.perCloserCap === 'number' && opts.perCloserCap > 0
+      ? opts.perCloserCap : outcomeList.LIST_CAP;
+    for (const list of lists) {
+      const { slackId, lang, entries } = list;
+      const closerName = list.closerEmail ? resolveSalesMember(list.closerEmail) : 'Ron Duarte';
+      const { shown, overflow } = outcomeList.orderForList(entries, listCap);
+      const headerKey = `outcome-list-header:${slackId}`;
+      const { data: prevHeaderRows } = await supabase
+        .from('agent_knowledge').select('value').eq('key', headerKey).limit(1);
+      const [, prevHeaderChannel, prevHeaderTs] = String(prevHeaderRows?.[0]?.value || '').split('|');
+
+      const headerText = outcomeList.buildListHeader({
+        lang, count: entries.length, overflow, others: slackId === RON_SLACK_ID ? others : [],
+      });
+      if (!headerText) {
+        // Nothing open: yesterday's header would read as today's count.
+        if (prevHeaderTs) {
+          await deleteOwnMessage(prevHeaderChannel, prevHeaderTs);
+          await upsertKnowledge('process', headerKey, `cleared|${todayISO}`, 'outcome-list');
+        }
+        continue;
+      }
+
+      let header;
+      try {
+        header = await slack.client.chat.postMessage({ channel: slackId, text: headerText });
+      } catch (hErr) {
+        // No header, no cards: yesterday's stay as they are rather than vanish.
+        console.error(`Outcome list header to ${closerName} failed:`, hErr.message);
+        continue;
+      }
+      await registerPostedReport(header, 'unlogged-outcome-reminder');
+      // header.channel is the D-channel id: what reactions.add and chat.delete need.
+      const channel = header.channel || slackId;
+      await upsertKnowledge('process', headerKey, `${todayISO}|${channel}|${header.ts || ''}`, 'outcome-list');
+      if (prevHeaderTs) await deleteOwnMessage(prevHeaderChannel, prevHeaderTs);
+
+      let sent = 0;
+      for (const entry of shown) {
+        const { appt, reopened, oldCard } = entry;
+        const email = (appt.prospect?.email || '').toLowerCase();
+        const pName = appt.prospect?.full_name || 'Unknown';
+        const proposalKey = `outcome-proposal:${appt.id}`;
+        // The card it replaces goes first, so a call never shows twice.
+        if (oldCard) {
+          await deleteOwnMessage(String(oldCard.channel || '').startsWith('D') ? oldCard.channel : channel, oldCard.ts);
         }
 
         const rec = matchRecordingToCall(reviRecordings, email, new Date(appt.scheduled_start).getTime());
@@ -13810,16 +13853,21 @@ async function runUnloggedOutcomeReminders(_correlationId, opts = {}) {
           funnelClass: funnel?.to_class,
         });
 
-        const dStr = formatICTime(appt.scheduled_start, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
         const heldDays = Math.floor((now - new Date(appt.scheduled_start).getTime()) / 86400000);
-        const cardText = buildOutcomeCardText({
-          prospectName: pName, whenStr: dStr, heldDays, rec, proposal, funnel, pipelineId,
-          nudgeCount: entry.count, reopened,
-        });
+        const cardText = lang === 'es'
+          ? outcomeList.buildListCardEs({
+            prospectName: pName, whenStr: outcomeList.whenEs(appt.scheduled_start), heldDays, rec, proposal, funnel,
+            acts: outcomeActionsFor(pipelineId), reopened,
+          })
+          : buildOutcomeCardText({
+            prospectName: pName,
+            whenStr: formatICTime(appt.scheduled_start, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+            heldDays, rec, proposal, funnel, pipelineId, reopened,
+          });
 
         try {
           const posted = await slack.client.chat.postMessage({
-            channel: slackId,
+            channel,
             text: cardText,
             metadata: {
               event_type: 'outcome_proposal',
@@ -13831,70 +13879,30 @@ async function runUnloggedOutcomeReminders(_correlationId, opts = {}) {
                 confidence: proposal.confidence,
                 rule: proposal.rule,
                 pipeline_id: pipelineId,
-                closer_email: closerEmail,
+                closer_email: list.closerEmail,
+                lang,
               },
             },
           });
-          // Store where the card lives so tomorrow's nudge bumps THIS thread
-          // instead of opening a new DM — "reminded 14×" is what a re-DM loop
-          // looks like from the closer's side.
-          await upsertKnowledge('process', proposalKey, `proposed|${todayISO}|${slackId}|${posted.ts || ''}`, 'outcome-proposal');
+          // Where the card lives, so tomorrow's run deletes THIS message.
+          await upsertKnowledge('process', proposalKey, `proposed|${todayISO}|${posted.channel || channel}|${posted.ts || ''}`, 'outcome-proposal');
           // Pre-seed one reaction per outcome so answering is a single tap on
           // an existing emoji, not a trip through the emoji picker. Won-hint
-          // cards stay unseeded — the only right answer there is a typed
+          // cards stay unseeded: the only right answer there is a typed
           // amount. Best-effort: an unseeded card still takes typed replies
-          // and manually added reactions. posted.channel is the D-channel id
-          // (chat.postMessage was addressed to the user id, which
-          // reactions.add does not accept).
+          // and manually added reactions.
           if (!proposal.wonHint && posted.ts) {
             for (const a of outcomeActionsFor(pipelineId)) {
-              await slack.client.reactions.add({ channel: posted.channel || slackId, timestamp: posted.ts, name: a.emojiName }).catch(() => {});
+              await slack.client.reactions.add({ channel: posted.channel || channel, timestamp: posted.ts, name: a.emojiName }).catch(() => {});
             }
           }
-          proposalsSent += 1;
+          sent += 1;
         } catch (propErr) {
           console.error(`Outcome card DM to ${closerName} failed:`, propErr.message);
-          aggregate.push(entry);
         }
       }
-      if (proposalsSent) console.log(`Outcome proposals sent to ${closerName}: ${proposalsSent}`);
-
-      if (aggregate.length) {
-        try {
-          const lines = [`Hey ${firstName} — these calls are still missing an outcome in GHL:\n`];
-          lines.push(`⚠️ Outcome not logged (${aggregate.length}):`);
-          aggregate.forEach(({ appt, count, proposalPending }) => {
-            const pName = appt.prospect?.full_name || 'Unknown';
-            const dStr  = formatICTime(appt.scheduled_start, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-            const heldDays = Math.floor((now - new Date(appt.scheduled_start).getTime()) / 86400000);
-            const nudge = count > 1 ? ` · reminded ${count}×` : '';
-            const pend  = proposalPending ? ' · ✅ the proposal above or reply to it' : '';
-            lines.push(`• ${pName} — ${dStr} CR — ${formatHeldAgo(heldDays)}${nudge}${pend}`);
-          });
-          lines.push('');
-          lines.push('Set the outcome on the opportunity card in GHL, or just reply here (e.g. `won 3500`, `lost`, `follow up`) and I\'ll log it for you.');
-          lines.push('');
-          lines.push('See something off? Thread on this message and tag @Max with the correction.');
-          const remPosted = await slack.client.chat.postMessage({ channel: slackId, text: lines.join('\n') });
-          await registerPostedReport(remPosted, 'unlogged-outcome-reminder');
-          console.log(`Unlogged-outcome reminder sent to ${closerName} (${aggregate.length} calls)`);
-        } catch (closerErr) {
-          console.error(`Unlogged-outcome reminder to ${closerName} failed:`, closerErr.message);
-        }
-      }
-    }
-
-    // Escalate 3+ day stragglers to Ron ───────────────────────────────────────
-    const dueEscalations = escalations.filter(e => !reopenedIds.has(e.appt.id));
-    if (dueEscalations.length && !opts.skipEscalation) {
-      const eLines = ['🚨 Outcome-logging escalation — 3+ days unlogged despite reminders:\n'];
-      dueEscalations.forEach(({ appt, closerName, count }) => {
-        const pName = appt.prospect?.full_name || 'Unknown';
-        const dStr  = formatICTime(appt.scheduled_start, { month: 'short', day: 'numeric' });
-        eLines.push(`• ${pName} — ${dStr} — closer: ${closerName} — reminded ${count}×`);
-      });
-      await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: eLines.join('\n') });
-      console.log(`Unlogged-outcome escalation sent to Ron (${dueEscalations.length} calls)`);
+      const otherNote = slackId === RON_SLACK_ID && others.length ? `, ${others.length} other-closer line(s)` : '';
+      console.log(`Outcome list sent to ${closerName}: ${sent} card(s)${overflow ? `, ${overflow} over the cap` : ''}${otherNote}`);
     }
 
     await reportUnmappedClosers('Unlogged-outcome reminders', unmappedClosers);
@@ -13903,6 +13911,22 @@ async function runUnloggedOutcomeReminders(_correlationId, opts = {}) {
   } catch (err) {
     console.error('Unlogged-outcome reminders error:', err.message);
     await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `⚠️ Unlogged-outcome reminder cron failed: ${err.message}` });
+  }
+}
+
+// Max deletes only what he posted himself (chat.delete with the bot token
+// refuses anything else). Used by the morning outcome list to clear
+// yesterday's open cards and header. A message that is already gone, or a DM
+// the bot cannot see, is not an error worth more than a log line.
+async function deleteOwnMessage(channel, ts) {
+  if (!channel || !ts) return false;
+  try {
+    await slack.client.chat.delete({ channel, ts });
+    return true;
+  } catch (err) {
+    const code = String(err?.data?.error || err?.message || '');
+    if (!/message_not_found|channel_not_found/.test(code)) console.warn(`deleteOwnMessage ${channel}/${ts} failed: ${code}`);
+    return false;
   }
 }
 
@@ -15362,18 +15386,20 @@ cron.schedule('0 9 * * 1-5', wrapCronJob('runSalesStandup', async (c) => { await
 // Sales call prep — every hour Mon–Fri (DMs closer 4h before any strategy call)
 cron.schedule('0 * * * 1-5',  wrapCronJob('runSalesCallPrep', async (c) => { await runSalesCallPrep(c); }),       { timezone: 'America/Costa_Rica' });
 
-// Unlogged GHL outcome reminders — 9 PM CR every day (DMs closers, escalates to Ron after 3d).
-// "Logged?" is read directly from revops_sales_outcomes (by appointment_id) —
+// Morning outcome list: 9 AM CR every day (was 9 PM until 2026-12-14). One
+// tappable message per unlogged call in each closer's DM; Ron's list adds one
+// line per other closer with calls 3+ days unlogged.
+// "Logged?" is read directly from revops_sales_outcomes (by appointment_id),
 // reliable since the dash.neurogrowth.io ingestion fix (PR #3, 2026-05-19).
-cron.schedule('0 21 * * *',   wrapCronJob('runUnloggedOutcomeReminders', async (c) => { await runUnloggedOutcomeReminders(c); }), { timezone: 'America/Costa_Rica' });
+cron.schedule('0 9 * * *',    wrapCronJob('runUnloggedOutcomeReminders', async (c) => { await runUnloggedOutcomeReminders(c); }), { timezone: 'America/Costa_Rica' });
 
-// One-shot outcome-card drain, for when waiting for 9 PM and the 5-per-closer
-// burst guard is the wrong call (2026-09-16: Jose's 11 never-sent cards after
+// One-shot outcome-card drain, for when waiting for 9 AM and the daily cap
+// is the wrong call (2026-09-16: Jose's 11 never-sent cards after
 // the closer-identity fix, #195). Set on Railway:
 //   OUTCOME_CARDS_RUN_ONCE="<any new token>"         arms it
 //   OUTCOME_CARDS_RUN_ONCE_CLOSERS="a@x.io,b@y.com"   optional, scope to closers
-// On boot it sends every due card uncapped, skips Ron's escalation (the nightly
-// run owns that), and claims `outcome-cards-run-once:<token>` BEFORE sending
+// On boot it sends every due card uncapped, skips Ron's other-closer lines (the
+// daily run owns those), and claims `outcome-cards-run-once:<token>` BEFORE sending
 // (see claimRunOnce), so a restart within 15 minutes can never deliver the
 // same batch twice; a claim that never reached `done` is retried after that.
 // Reusing a finished token is a no-op; pick a new one to drain again. Not wrapped in
@@ -15397,9 +15423,9 @@ async function runOutcomeCardsOnceIfRequested() {
   console.log('Outcome cards run-once: done.');
 }
 
-// Appointment-status sweep (Paso 1) — 3 PM CR, well ahead of the 9 PM outcome
-// reminders so any call it catches is already marked Showed by the time its
-// outcome card goes out. Its own cutoff only covers calls that ended 2h+
+// Appointment-status sweep (Paso 1): 3 PM CR, well ahead of the next morning's
+// 9 AM outcome list, so any call it catches is already marked Showed by the
+// time its outcome card goes out. Its own cutoff only covers calls that ended 2h+
 // before this 3 PM run — later calls still surface on the outcome card via
 // REVI recording matching instead. Ships in dry-run: set
 // APPT_STATUS_SYNC_MODE=live to let it write to GHL. Kill switch is that same
@@ -25982,7 +26008,7 @@ const STATIC_CRON_SCHEDULES = {
   runBacklogReactivation:       '30 9 * * 1-5',
   runStalledProspectFollowups:  '0 11 * * 1-5',
   runStrikeSalesDigest:         '30 21 * * *',
-  runUnloggedOutcomeReminders:  '0 21 * * *',
+  runUnloggedOutcomeReminders:  '0 9 * * *',
   runVocExtraction:             '0 2 * * 1',
   runVocExtractionMonthly:      '0 6 1 * *',
   runWeeklyPortalTrends:        '30 22 * * 5',
@@ -26446,7 +26472,7 @@ async function handleOutcomeCardThreadReply(message, say) {
     return `[CONTEXT: this message is a reply in the outcome-card thread for prospect ${payload.prospect_name} (appointment_id ${payload.appointment_id}). If the user is stating that call's outcome in their own words, log it with log_call_outcome for THIS prospect — never ask which prospect they mean.]`;
   }
   if (parsed.outcome === 'won' && !parsed.revenue) {
-    await say({ text: 'Almost — logging won needs the real amount: `won 3500`.', thread_ts: message.thread_ts });
+    await say({ text: payload.lang === 'es' ? outcomeList.WON_NEEDS_AMOUNT_ES : 'Almost: logging won needs the real amount, for example `won 3500`.', thread_ts: message.thread_ts });
     return true;
   }
 
@@ -26469,7 +26495,10 @@ async function handleOutcomeCardThreadReply(message, say) {
       : ` ⚠️ Logged in the portal, but I couldn't move the GHL card (${move?.message || 'unknown error'}) — please move it by hand.`;
     const att = result.attendance;
     const attNote = att?.ok && !att.already ? ` Attendance set to *${att.status}*.` : '';
-    await say({ text: `Logged *${label}*${parsed.revenue ? ` ($${parsed.revenue})` : ''} for ${payload.prospect_name}.${statusNote}${moveNote}${attNote}`, thread_ts: message.thread_ts });
+    const loggedText = payload.lang === 'es'
+      ? outcomeList.loggedLineEs({ word: outcomeList.ES_WORD[parsed.outcome] || label, prospectName: payload.prospect_name, revenue: parsed.revenue, move })
+      : `Logged *${label}*${parsed.revenue ? ` ($${parsed.revenue})` : ''} for ${payload.prospect_name}.${statusNote}${moveNote}${attNote}`;
+    await say({ text: loggedText, thread_ts: message.thread_ts });
     await offerCallFieldsForm({ channel: message.channel, ts: message.thread_ts, payload, outcome: parsed.outcome });
   } else if (result.reason === 'exists') {
     // The one legitimate second write: a follow_up row promoted to the
@@ -26484,7 +26513,9 @@ async function handleOutcomeCardThreadReply(message, say) {
       });
       await reportOpenDealCardResult({ channel: message.channel, ts: message.thread_ts, payload, result: promo, outcome: parsed.outcome, revenue: parsed.revenue });
     } else {
-      await say({ text: `Already logged as *${result.existing?.outcome || 'unknown'}* (source: ${result.existing?.source || '?'}) — I never overwrite, so no change.`, thread_ts: message.thread_ts });
+      await say({ text: payload.lang === 'es'
+        ? outcomeList.alreadyLoggedEs(result.existing?.outcome)
+        : `Already logged as *${result.existing?.outcome || 'unknown'}* (source: ${result.existing?.source || '?'}). I never overwrite, so no change.`, thread_ts: message.thread_ts });
     }
   } else if (result.reason === 'won_needs_revenue') {
     await say({ text: 'Logging won needs the amount — `won 3500`.', thread_ts: message.thread_ts });
@@ -26970,7 +27001,11 @@ async function reportOutcomeCardResult({ channel, ts, payload, result, outcome }
     const label = stages[outcome]?.label || String(outcome).replace('_', ' ');
     const att = result.attendance;
     const attNote = att?.ok && !att.already ? ` Attendance set to *${att.status}* — that's Paso 1 done too.` : '';
-    await slack.client.chat.postMessage({ channel, thread_ts: ts, text: `Logged *${label}* for ${payload.prospect_name}.${statusNote}${moveNote}${attNote}` });
+    // Cards from the Spanish morning list answer in Spanish (2026-12-14).
+    const loggedText = payload.lang === 'es'
+      ? outcomeList.loggedLineEs({ word: outcomeList.ES_WORD[outcome] || label, prospectName: payload.prospect_name, move })
+      : `Logged *${label}* for ${payload.prospect_name}.${statusNote}${moveNote}${attNote}`;
+    await slack.client.chat.postMessage({ channel, thread_ts: ts, text: loggedText });
     await offerCallFieldsForm({ channel, ts, payload, outcome });
   } else if (result.reason === 'exists') {
     // A tapped terminal answer on a card whose row already says follow_up is
@@ -26986,7 +27021,9 @@ async function reportOutcomeCardResult({ channel, ts, payload, result, outcome }
       return;
     }
     await slack.client.reactions.add({ channel, timestamp: ts, name: 'white_check_mark' }).catch(() => {});
-    await slack.client.chat.postMessage({ channel, thread_ts: ts, text: `Already logged as *${result.existing?.outcome || 'unknown'}* (source: ${result.existing?.source || '?'}) — I never overwrite, so no change.` });
+    await slack.client.chat.postMessage({ channel, thread_ts: ts, text: payload.lang === 'es'
+      ? outcomeList.alreadyLoggedEs(result.existing?.outcome)
+      : `Already logged as *${result.existing?.outcome || 'unknown'}* (source: ${result.existing?.source || '?'}). I never overwrite, so no change.` });
   } else {
     await slack.client.reactions.add({ channel, timestamp: ts, name: 'warning' }).catch(() => {});
     await slack.client.chat.postMessage({ channel, thread_ts: ts, text: `Couldn't log it: ${result.message || result.reason}. Log it in GHL directly, or tell Ron the outcome write path is down.` });

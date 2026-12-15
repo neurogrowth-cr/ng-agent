@@ -25,7 +25,7 @@ function check(label, actual, expected) {
 
 // ── shouldReopenConfirmedCard ────────────────────────────────────────────────
 const fnStart = SRC.indexOf('async function shouldReopenConfirmedCard');
-const fnEnd = SRC.indexOf('// Fires 9 PM CR every day.', fnStart);
+const fnEnd = SRC.indexOf('// Fires 9 AM CR every day', fnStart);
 if (fnStart < 0 || fnEnd < 0) { console.error('FAIL: could not extract shouldReopenConfirmedCard'); process.exit(1); }
 const fnSrc = SRC.slice(fnStart, fnEnd);
 
@@ -97,12 +97,13 @@ const cron = SRC.slice(cronStart, cronEnd);
 
   console.log('runUnloggedOutcomeReminders: wiring and ordering');
   const iReopen = cron.indexOf("prior[0] === 'confirmed' && await shouldReopenConfirmedCard(appt.id)");
-  const iSkip = cron.indexOf('if (prior && !reopened)');
+  const iSkip = cron.indexOf("if (!reopened && (state === 'dismissed' || state === 'confirmed')) continue;");
   const iCard = cron.indexOf('buildOutcomeCardText({');
+  const iCardEs = cron.indexOf('outcomeList.buildListCardEs({');
   check('3a the confirmed state is what triggers the portal re-check', iReopen > 0, true);
-  check('3b the re-check runs before the existing-card branch can skip the call', iReopen < iSkip, true);
-  check('3c a reopened call falls through to a fresh card', iSkip < iCard, true);
-  check('3d the fresh card is told it is a reopen', /nudgeCount: entry\.count, reopened,/.test(cron), true);
+  check('3b the re-check runs before a confirmed or dismissed card is skipped', iReopen > 0 && iReopen < iSkip, true);
+  check('3c a reopened call falls through to a fresh card, in either language', iSkip > 0 && iSkip < iCard && iSkip < iCardEs, true);
+  check('3d both cards are told it is a reopen', /pipelineId, reopened,/.test(cron) && /acts: outcomeActionsFor\(pipelineId\), reopened,/.test(cron), true);
   check('3e the nudge counter restarts so the card never says "nudged 14x"', /entry\.count = 1;/.test(cron), true);
   check('3f the escalation clock restarts with it', cron.includes("`outcome-reminder:${appt.id}`, `${todayISO}|1`"), true);
   check('3g a reopened call is kept out of tonight\'s escalation to Ron', cron.includes('escalations.filter(e => !reopenedIds.has(e.appt.id))'), true);
