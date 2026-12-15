@@ -1734,3 +1734,9 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - Rules in `lib/prospectWhatsappReply.js`, tested in `test/prospect-whatsapp-reply.test.js`.
 - Not changed: the day-before setter card (Content Bridge). It ends when the dash reminders go live.
 - Not seen yet: a real post. Nothing calls the endpoint until the dash flag is on.
+
+## 2026-12-15: Content Bridge 24h setter card retired (#639); full prospect number in the WhatsApp reply post (#638)
+
+- #639 removes `runBridge24hCards` (133 lines of `index.js`), its `STATIC_CRON_SCHEDULES` entry, `lib/bridgeReminder.js` and `test/bridge-reminder.test.js`. Ron decided on 2026-12-14 (strategy #213) that the card ends when the dash's WhatsApp call reminders go live. They went live on 2026-12-15 (dash #753, `WHATSAPP_CALL_REMINDERS_ENABLED=true`). The card never left shadow mode: it only DMed Ron, hourly 8 AM to 8 PM CR. Its `agent_knowledge` stamps stay. Video C, once recorded, goes into a new dash WhatsApp template, not back into Max. Label `major-change`.
+- #638: the #ng-sales-goats post for a prospect's WhatsApp reply shows the full number as a `wa.me` link when the dash sends `phone` (E.164, dash #746), else "número terminado en NNNN".
+- Live since 2026-12-15: the first real confirmation went out at 17:10 CR and Meta reported it read. Not seen yet: a real prospect reply reaching `/webhook/prospect-whatsapp-reply`.
