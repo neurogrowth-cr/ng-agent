@@ -17,6 +17,7 @@ const BODY = {
   closerId: null,
   ghlContactId: 'abcDEF1234567890',
   phoneLast4: '7777',
+  phone: '+50688887777',
   text: '  No   puedo a esa hora ',
   stopRequested: false,
   mode: 'live',
@@ -43,7 +44,9 @@ check('2c  nobody when nothing maps', pw.mentionFor({ ...reply, setterId: 'x', c
 
 // ── 3. The post
 const text = pw.formatReply(reply, { locationId: 'LOC123', mention: 'U0BFA4SRVQC' });
-check('3a  names the prospect and tags the setter', text.split('\n')[0], '💬 *Ana Rojas* respondió al WhatsApp de recordatorios (número terminado en 7777) <@U0BFA4SRVQC>');
+check('3a  names the prospect, shows the full number as a WhatsApp link, tags the setter', text.split('\n')[0], '💬 *Ana Rojas* respondió al WhatsApp de recordatorios (<https://wa.me/50688887777|+50688887777>) <@U0BFA4SRVQC>');
+check('3k  without the full number, the last 4 digits', pw.formatReply({ ...reply, phone: null }, {}).split('\n')[0], '💬 *Ana Rojas* respondió al WhatsApp de recordatorios (número terminado en 7777)');
+check('1k  a phone that is not E.164 is refused', pw.checkReply({ ...BODY, phone: '8888 7777' }).ok, false);
 check('3b  shows the call time', text.includes('Llamada: miércoles, 16 de diciembre, 3:00 p. m. (hora de Costa Rica)'), true);
 check('3c  quotes the message', text.includes('> No puedo a esa hora'), true);
 check('3d  links the GHL contact', text.includes('<https://app.gohighlevel.com/v2/location/LOC123/contacts/detail/abcDEF1234567890|Ver contacto en GHL>'), true);
