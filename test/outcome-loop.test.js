@@ -311,6 +311,21 @@ check('conversation falls through to the LLM', g.parseOutcomeReply('hey can you 
 check('a sentence containing "lost" is NOT a command', g.parseOutcomeReply('I think we lost her to a competitor honestly'), null);
 check('empty is null', g.parseOutcomeReply(''), null);
 
+console.log('parseOutcomeReply: Spanish, since the morning list is in Spanish (2026-12-14)');
+check('ganado 5000', g.parseOutcomeReply('ganado 5000'), { outcome: 'won', revenue: 5000 });
+check('ganado 5.000 is five thousand', g.parseOutcomeReply('ganado 5.000'), { outcome: 'won', revenue: 5000 });
+check('cerró 4.5k', g.parseOutcomeReply('cerró 4.5k'), { outcome: 'won', revenue: 4500 });
+check('gané $3,500', g.parseOutcomeReply('gané $3,500'), { outcome: 'won', revenue: 3500 });
+check('bare ganado asks for the amount', g.parseOutcomeReply('ganado'), { outcome: 'won', revenue: null });
+check('seguimiento', g.parseOutcomeReply('Seguimiento'), { outcome: 'follow_up', revenue: null });
+check('perdido', g.parseOutcomeReply('perdido'), { outcome: 'lost', revenue: null });
+check('no califica', g.parseOutcomeReply('no califica'), { outcome: 'disqualified', revenue: null });
+check('VSL merged button types as perdido / no califica', g.parseOutcomeReply('perdido / no califica'), { outcome: 'disqualified', revenue: null });
+check('no se presentó', g.parseOutcomeReply('no se presentó'), { outcome: 'no_show', revenue: null });
+check('a word that starts like ganado is not a command', g.parseOutcomeReply('ganador'), null);
+check('a Spanish sentence is conversation', g.parseOutcomeReply('creo que lo perdimos por precio'), null);
+check('won 3.5k still means three and a half thousand', g.parseOutcomeReply('won 3.5k'), { outcome: 'won', revenue: 3500 });
+
 console.log('nearestAppointmentToCall — bind a REVI note to the call it describes');
 const CT = Date.parse('2026-08-14T20:00:00Z');
 const HR = 3600e3;
