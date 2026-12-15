@@ -19026,6 +19026,47 @@ function handlePortalRequest(req, res) {
   });
 }
 
+// ─── PROSPECT WHATSAPP REPLIES (dash call reminders → #ng-sales-goats) ───────
+// The dash sends sales prospects WhatsApp reminders for their strategy call and
+// answers any reply automatically with the link to the sales WhatsApp. It then
+// calls this (dash src/lib/call-reminders/inbound.ts) so the setter can follow
+// up (Ron, 2026-12-14, strategy #213). Same auth as portal requests. mode
+// "live" posts to #ng-sales-goats and tags the setter when the GHL user maps
+// exactly; "dry_run" goes to Ron's DM. Each WhatsApp message posts once (24 h
+// memory). Rules and text: lib/prospectWhatsappReply.js.
+const prospectWhatsappReplyLib = require('./lib/prospectWhatsappReply');
+const PROSPECT_REPLY_CHANNEL = String(process.env.PROSPECT_REPLY_CHANNEL || '').trim() || 'C0AJANQBYUE'; // #ng-sales-goats
+const prospectReplySeen = portalRequestLib.createSeen(24 * 60 * 60 * 1000);
+
+function handleProspectWhatsappReply(req, res) {
+  readPortalWebhook(req, res, async (payload, json) => {
+    const checked = prospectWhatsappReplyLib.checkReply(payload);
+    if (!checked.ok) {
+      console.warn(`[prospect-whatsapp-reply] refused: ${checked.problem}`);
+      return json(400, { ok: false, error: checked.problem });
+    }
+    const reply = checked.reply;
+    if (prospectReplySeen.has(reply.id)) return json(200, { ok: true, duplicate: true });
+    prospectReplySeen.add(reply.id);
+    const live = reply.mode === 'live';
+    const mention = prospectWhatsappReplyLib.mentionFor(reply, (id) => GHL_TO_SLACK[String(id).toLowerCase().trim()] || null);
+    const text = prospectWhatsappReplyLib.formatReply(reply, { locationId: process.env.GHL_LOCATION_ID, mention: live ? mention : null });
+    try {
+      await slack.client.chat.postMessage(live
+        ? { channel: PROSPECT_REPLY_CHANNEL, text, unfurl_links: false }
+        : { channel: RON_SLACK_ID, text: `[DRY RUN → ${PROSPECT_REPLY_CHANNEL}${mention ? `, tags <@${mention}>` : ''}]\n${text}`, unfurl_links: false });
+      console.log(`[prospect-whatsapp-reply] posted ${reply.id} (${reply.mode})`);
+      logActivity({ event_type: 'alert', event_source: 'webhook', action: 'prospectWhatsappReply', status: 'success' });
+      return json(200, { ok: true, posted: true, mode: reply.mode });
+    } catch (err) {
+      prospectReplySeen.delete(reply.id);
+      console.error(`[prospect-whatsapp-reply] post failed for ${reply.id}: ${err.message}`);
+      logActivity({ event_type: 'alert', event_source: 'webhook', action: 'prospectWhatsappReply', status: 'error', error_message: err.message });
+      return json(502, { ok: false, error: 'slack post failed' });
+    }
+  });
+}
+
 // ─── MONTHLY CLIENT REPORT READY (dash → #ng-marktech-internal) ──────────────
 // The dash writes each client's 30-day report (numbers and diagnosis) the
 // morning its cycle closes and calls this (dash src/lib/monthly-report/notify.ts).
@@ -19187,6 +19228,8 @@ const healthServer = http.createServer((req, res) => {
     handlePortalRequest(req, res);
   } else if (req.url === '/webhook/portal-request-update' && req.method === 'POST') {
     handlePortalRequestUpdate(req, res);
+  } else if (req.url === '/webhook/prospect-whatsapp-reply' && req.method === 'POST') {
+    handleProspectWhatsappReply(req, res);
   } else if (req.url === '/webhook/monthly-report-ready' && req.method === 'POST') {
     handleMonthlyReportReady(req, res);
   } else if (req.url === '/webhook/agency-move-overdue' && req.method === 'POST') {
