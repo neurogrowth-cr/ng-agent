@@ -20922,6 +20922,178 @@ async function runLicenseRosterReport(correlationId) {
 }
 cron.schedule('0 8 * * 1,4', wrapCronJob('runLicenseRosterReport', async (c) => { await runLicenseRosterReport(c); }), { timezone: 'America/Costa_Rica' });
 
+// ─── CLIENT WHATSAPP GROUPS (ng-sentinel) ───────────────────────────────────
+// Ron, 2026-12-15: ng-sentinel (Railway, read-only listener on Ron's number)
+// stores the client WhatsApp groups in schema `wa` of this Supabase project.
+// Recipes: ~/automations/ops/recipes/wa-unanswered-daily.md and
+//          ~/automations/ops/recipes/wa-client-voice-weekly.md
+//   runWaUnansweredDaily  weekdays 08:00 CR: client messages nobody answered
+//                         by 18:00 the same working day (Ron's rule).
+//   runWaWeeklyReport     Mondays 08:15 CR: response times, quiet groups and the
+//                         client voice (Haiku reads the week's client messages).
+//   checkWaListenerHealth every 10 min: wa.heartbeat stale or not ready, DM Ron.
+// Pure logic and the post contracts: lib/waReports.js, lib/waHealth.js,
+// test/wa-reports.test.js. Max only reads `wa`; it never writes there.
+// `wa` refuses the anon key by design, so this client uses WA_SUPABASE_KEY, a
+// Railway reference to ng-sentinel's own key. Without it every job skips.
+// Mode: WA_REPORTS_MODE=dry (default) sends both posts to Ron's DM with a
+// [DRY RUN] prefix; =live posts to #ng-marktech-internal (OPS_BRIEF_CHANNEL).
+// Kill switches: WA_REPORTS=off (both posts), WA_HEALTH_WATCH=off.
+const waReports = require('./lib/waReports');
+const waHealthLib = require('./lib/waHealth');
+const waSupabase = process.env.WA_SUPABASE_KEY
+  ? createClient(process.env.SUPABASE_URL, process.env.WA_SUPABASE_KEY, { auth: { persistSession: false }, db: { schema: 'wa' } })
+  : null;
+let waMissingKeyNoted = false;
+
+async function waNoteMissingKey(job) {
+  console.warn(`[wa] ${job} skipped: WA_SUPABASE_KEY is not set`);
+  if (waMissingKeyNoted) return;
+  waMissingKeyNoted = true;
+  await slack.client.chat.postMessage({ channel: RON_SLACK_ID,
+    text: `⚠️ WhatsApp reports skipped (${job}): WA_SUPABASE_KEY is not set on Max, so Max cannot read the client groups. Nothing was posted.` }).catch(() => {});
+}
+
+// Every row of a query, 1,000 at a time (PostgREST caps a page at 1,000).
+async function waReadAll(build) {
+  const out = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await build().range(from, from + 999);
+    if (error) throw new Error(`wa read failed: ${error.message}`);
+    out.push(...(data || []));
+    if (!data || data.length < 1000) return out;
+  }
+}
+
+async function waReadBase() {
+  const [groups, team] = await Promise.all([
+    waReadAll(() => waSupabase.from('groups').select('group_id, name, monitored, client_dashboard_id').order('group_id')),
+    waReadAll(() => waSupabase.from('team_numbers').select('sender_id, name').order('sender_id')),
+  ]);
+  const monitored = groups.filter((g) => g.monitored);
+  if (!monitored.length) throw new Error('wa.groups has no monitored group (a broken read, not a quiet week)');
+  const clientNames = new Map();
+  const ids = [...new Set(monitored.map((g) => g.client_dashboard_id).filter(Boolean))];
+  if (portalPg && ids.length) {
+    try {
+      const { rows } = await portalPg.query('SELECT id::text AS id, client_name FROM client_dashboards WHERE id = ANY($1::uuid[])', [ids]);
+      for (const r of rows) if (r.client_name) clientNames.set(r.id, r.client_name);
+    } catch (e) { console.warn('[wa] client names read failed, using group names:', e.message); }
+  }
+  return { groups: monitored, groupsById: new Map(monitored.map((g) => [g.group_id, g])), team, clientNames };
+}
+
+async function waReadMessages(sinceIso, groupIds) {
+  return waReadAll(() => waSupabase.from('messages')
+    .select('message_id, group_id, from_me, sender_id, sender_name, sent_at, type, text')
+    .gte('sent_at', sinceIso).in('group_id', groupIds).order('sent_at').order('message_id'));
+}
+
+async function waPost(job, text, summary, correlationId) {
+  const live = String(process.env.WA_REPORTS_MODE || 'dry') === 'live';
+  const target = live ? OPS_BRIEF_CHANNEL : RON_SLACK_ID;
+  const body = live ? text : `[DRY RUN → #ng-marktech-internal]\n${text}`;
+  const posted = await slack.client.chat.postMessage({ channel: target, text: body, unfurl_links: false, unfurl_media: false });
+  if (!posted || posted.ok === false) throw new Error(`${job} not posted to ${target}`);
+  logActivity({ event_type: 'report', event_source: 'cron', action: job, status: 'ok', correlation_id: correlationId,
+    output: { posted: true, mode: live ? 'live' : 'dry', ...summary } });
+}
+
+async function waContractFailed(job, problems) {
+  await slack.client.chat.postMessage({ channel: RON_SLACK_ID,
+    text: `⚠️ ${job} NOT posted: ${problems.join('; ')}. Nothing went to the channel.` }).catch(() => {});
+  throw new Error(`${job} contract failed: ${problems.join('; ')}`);
+}
+
+async function runWaUnansweredDaily(correlationId) {
+  if (String(process.env.WA_REPORTS || '') === 'off') return;
+  if (!waSupabase) return waNoteMissingKey('runWaUnansweredDaily');
+  const now = new Date();
+  const base = await waReadBase();
+  const messages = await waReadMessages(new Date(now.getTime() - 7 * 24 * 3600e3).toISOString(), [...base.groupsById.keys()]);
+  const items = waReports.findUnanswered(messages, base.team, now);
+  const text = waReports.formatUnanswered(items, base.groupsById, base.clientNames, now);
+  const problems = waReports.checkUnansweredPost(text, items);
+  if (problems.length) return waContractFailed('WhatsApp unanswered list', problems);
+  await waPost('runWaUnansweredDaily', text, { unanswered: items.length, groups: base.groups.length, messages: messages.length }, correlationId);
+}
+
+async function waClientVoice(messages, base, correlationId) {
+  const input = waReports.buildVoiceInput(messages, base.team, base.groupsById, base.clientNames);
+  if (!input.text) return { voice: null, note: 'Sin mensajes de clientes esta semana.' };
+  const t0 = Date.now();
+  const res = await anthropic.messages.create({ model: MODEL_LIGHT, thinking: THINKING_OFF, max_tokens: waReports.VOICE_MAX_TOKENS,
+    messages: [{ role: 'user', content: waReports.buildVoicePrompt(input.text) }] });
+  logLlmFromAnthropicResponse(res, Date.now() - t0, correlationId, 'wa_client_voice');
+  if (res.stop_reason === 'max_tokens') return { voice: null, note: 'No se pudo leer la voz del cliente esta semana (respuesta cortada).' };
+  const text = res.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+  const checked = waReports.validateVoice(waReports.parseJsonObject(text), input.text);
+  if (!checked) {
+    console.warn(`[wa] client voice junk (${text.length} chars)`);
+    return { voice: null, note: 'No se pudo leer la voz del cliente esta semana (respuesta inválida).' };
+  }
+  if (checked.dropped) console.warn(`[wa] client voice: dropped ${checked.dropped} item(s) whose quote was not in the messages`);
+  const note = input.truncated ? 'Semana muy larga: se leyó una parte de los mensajes.' : null;
+  return { voice: checked.voice, note, dropped: checked.dropped };
+}
+
+async function runWaWeeklyReport(correlationId) {
+  if (String(process.env.WA_REPORTS || '') === 'off') return;
+  if (!waSupabase) return waNoteMissingKey('runWaWeeklyReport');
+  const now = new Date();
+  const until = now;
+  const since = new Date(now.getTime() - 7 * 24 * 3600e3);
+  const base = await waReadBase();
+  const groupIds = [...base.groupsById.keys()];
+  // One extra day before the window, so a burst open at the start has its client message.
+  const messages = await waReadMessages(new Date(since.getTime() - 24 * 3600e3).toISOString(), groupIds);
+  const week = messages.filter((m) => new Date(m.sent_at) >= since);
+  const times = waReports.summarizeTimes(waReports.responseTimes(messages, base.team, since, until));
+  const unanswered = waReports.findUnanswered(messages, base.team, now);
+
+  const team = waReports.teamMap(base.team);
+  const { data: first } = await waSupabase.from('messages').select('sent_at').order('sent_at').limit(1);
+  const quietSince = new Date(now.getTime() - waReports.QUIET_DAYS * 24 * 3600e3).toISOString();
+  const recent = await waReadMessages(quietSince, groupIds);
+  const lastClientAt = new Map();
+  for (const m of recent) if (!waReports.isTeam(m, team)) lastClientAt.set(m.group_id, m.sent_at);
+  const quiet = waReports.quietGroups(base.groups, lastClientAt, first && first[0] && first[0].sent_at, now);
+
+  let voice = null; let note = null; let dropped = 0;
+  try { ({ voice, note, dropped = 0 } = await waClientVoice(week, base, correlationId)); }
+  catch (e) { console.warn('[wa] client voice failed:', e.message); note = 'No se pudo leer la voz del cliente esta semana.'; }
+
+  const text = waReports.formatWeekly({ since, until, times, unansweredCount: unanswered.length, quiet, groupsById: base.groupsById,
+    clientNames: base.clientNames, voice, voiceNote: note, groupCount: base.groups.length, messageCount: week.length });
+  const problems = waReports.checkWeeklyPost(text);
+  if (problems.length) return waContractFailed('WhatsApp weekly report', problems);
+  await waPost('runWaWeeklyReport', text, { answered: times.n, median_min: times.median, unanswered: unanswered.length,
+    quiet: quiet ? quiet.length : null, voice_ok: Boolean(voice), voice_dropped: dropped, messages: week.length }, correlationId);
+}
+
+let waWatchState = null;
+async function checkWaListenerHealth() {
+  if (String(process.env.WA_HEALTH_WATCH || '') === 'off') return;
+  if (!waSupabase) return; // the report jobs tell Ron once that the key is missing
+  let result;
+  try {
+    const { data, error } = await waSupabase.from('heartbeat').select('at, state').eq('id', 1).limit(1);
+    result = waHealthLib.classifyWaHeartbeat({ data, error });
+  } catch (err) {
+    result = waHealthLib.classifyWaHeartbeat({ thrown: err });
+  }
+  const { state, posts } = waHealthLib.stepWaWatch(waWatchState || waHealthLib.newWaWatchState(), result);
+  waWatchState = state;
+  if (result.kind !== 'ok') console.warn(`[wa-health] ${result.kind} poll ${state[result.kind].streak}/${waHealthLib.WA_WATCH_STREAK}: ${result.reason}`);
+  for (const text of posts) {
+    await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text }).catch((e) => console.error('[wa-health] Ron DM failed:', e.message));
+  }
+}
+
+cron.schedule('0 8 * * 1-5', wrapCronJob('runWaUnansweredDaily', async (c) => { await runWaUnansweredDaily(c); }), { timezone: 'America/Costa_Rica' });
+cron.schedule('15 8 * * 1', wrapCronJob('runWaWeeklyReport', async (c) => { await runWaWeeklyReport(c); }), { timezone: 'America/Costa_Rica' });
+cron.schedule('*/10 * * * *', wrapCronJob('checkWaListenerHealth', async () => { await checkWaListenerHealth(); }), { timezone: 'America/Costa_Rica' });
+
 // ─── SALES NAVIGATOR SEAT WATCH (fulfillment) ───────────────────────────────
 // Ron and Valeria, 2026-12-08: a Sales Navigator seat lasts 27 days and is
 // renewed by hand from the provider's Google Sheet, which only grows, so seats
@@ -25874,6 +26046,9 @@ const STATIC_CRON_SCHEDULES = {
   runCampaignHealthWbrReminder: '30 15 * * 1',
   runKaiEscalationsDigest:      '30 8 * * 1',
   runLicenseRosterReport:       '0 8 * * 1,4',
+  runWaUnansweredDaily:         '0 8 * * 1-5',
+  runWaWeeklyReport:            '15 8 * * 1',
+  checkWaListenerHealth:        '*/10 * * * *',
   runSalesNavSeatWatch:         '10 8 * * 1-5',
   runApptDeletionSweep:         '20 7,10,13,16,19 * * *',
   runAutoStrikeMover:           '0 7,9,11,13,15,17,19,21 * * *',
