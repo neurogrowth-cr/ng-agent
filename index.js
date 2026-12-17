@@ -21094,6 +21094,81 @@ cron.schedule('0 8 * * 1-5', wrapCronJob('runWaUnansweredDaily', async (c) => { 
 cron.schedule('15 8 * * 1', wrapCronJob('runWaWeeklyReport', async (c) => { await runWaWeeklyReport(c); }), { timezone: 'America/Costa_Rica' });
 cron.schedule('*/10 * * * *', wrapCronJob('checkWaListenerHealth', async () => { await checkWaListenerHealth(); }), { timezone: 'America/Costa_Rica' });
 
+// ─── CLIENT WHATSAPP GROUPS: automatic matching ─────────────────────────────
+// Ron, 2026-12-16: a new client's group arrives switched off. Daily 07:30 CR
+// Max matches switched-off groups to active portal clients (lib/waGroupMatch.js):
+// one strong unique match = switched on and linked, with a DM to Ron; a weaker
+// or shared match on a group first seen in the last 24 h = a DM question to Ron
+// (✅ switch on, ❌ leave off; handleWaGroupMatchReaction); no match = nothing.
+// Mondays the DM also lists active clients with no group on.
+// Recipe: ~/automations/ops/recipes/wa-group-match.md. Writes only
+// wa.groups.monitored + client_dashboard_id. Kill switch WA_GROUP_MATCH=off.
+const waGroupMatch = require('./lib/waGroupMatch');
+const WA_GROUP_MATCH_EVENT = 'wa_group_match';
+
+async function waActiveClients() {
+  if (!portalPg) throw new Error('PORTAL_READONLY_DATABASE_URL is not set');
+  const { rows } = await portalPg.query(
+    'SELECT id::text AS id, client_name FROM client_dashboards WHERE is_active = true AND COALESCE(is_demo, false) = false');
+  if (!rows.length) throw new Error('no active clients read (a broken read, not an empty list)');
+  return rows;
+}
+
+async function waSwitchGroupOn(groupId, clientId) {
+  const { data, error } = await waSupabase.from('groups')
+    .update({ monitored: true, client_dashboard_id: clientId, updated_at: new Date().toISOString() })
+    .eq('group_id', groupId).eq('monitored', false).select('group_id');
+  if (error) throw new Error(`wa group switch-on failed: ${error.message}`);
+  return (data || []).length;
+}
+
+async function runWaGroupMatch(correlationId) {
+  if (String(process.env.WA_GROUP_MATCH || '') === 'off') return;
+  if (!waSupabase) return waNoteMissingKey('runWaGroupMatch');
+  const now = new Date();
+  const [groups, clients] = await Promise.all([
+    waReadAll(() => waSupabase.from('groups').select('group_id, name, monitored, client_dashboard_id, created_at').order('group_id')),
+    waActiveClients(),
+  ]);
+  if (!groups.length) throw new Error('wa.groups is empty (a broken read)');
+  const plan = waGroupMatch.planGroupMatches(groups, clients, new Date(now.getTime() - 24 * 3600e3));
+
+  const switched = [];
+  for (const a of plan.auto) {
+    if (await waSwitchGroupOn(a.group.group_id, a.client.id)) switched.push(a);
+  }
+  const autoText = waGroupMatch.formatAutoDm(switched);
+  if (autoText) await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: autoText });
+  for (const item of plan.ask) {
+    await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: waGroupMatch.formatAskDm(item),
+      metadata: { event_type: WA_GROUP_MATCH_EVENT, event_payload: { group_id: item.group.group_id, client_id: item.options[0].client.id } } });
+  }
+  let without = [];
+  const crDay = new Date(now.getTime() - 6 * 3600e3).getUTCDay();
+  if (crDay === 1) {
+    const after = groups.map((g) => { const s = switched.find((x) => x.group.group_id === g.group_id); return s ? { ...g, monitored: true, client_dashboard_id: s.client.id } : g; });
+    without = waGroupMatch.clientsWithoutGroup(after, clients);
+    const text = waGroupMatch.formatWithoutGroup(without);
+    if (text) await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text });
+  }
+  logActivity({ event_type: 'report', event_source: 'cron', action: 'runWaGroupMatch', status: 'ok', correlation_id: correlationId,
+    output: { switched_on: switched.length, asked: plan.ask.length, clients_without_group: crDay === 1 ? without.length : null } });
+}
+
+// Ron's ✅ / ❌ on a group question (Route -0.45 in the reaction handler).
+async function handleWaGroupMatchReaction(event, baseEmoji, msg, payload) {
+  if (event.user !== RON_SLACK_ID) return;
+  const reply = (text) => slack.client.chat.postMessage({ channel: event.item.channel, thread_ts: event.item.ts, text }).catch(() => {});
+  if (CAMPAIGN_SKIP_EMOJIS.has(baseEmoji)) { await reply('Listo, ese grupo queda apagado.'); return; }
+  if (!waSupabase) { await reply('No pude activarlo: falta WA_SUPABASE_KEY en Max.'); return; }
+  const n = await waSwitchGroupOn(payload.group_id, payload.client_id);
+  await reply(n ? 'Activado. Max empieza a escucharlo en unos 10 minutos.' : 'Ese grupo ya estaba activo, no cambié nada.');
+  logActivity({ event_type: 'action', event_source: 'slack_reaction', action: 'waGroupMatchApproved', status: 'ok',
+    output: { switched_on: n, group_id: payload.group_id, client_id: payload.client_id } });
+}
+
+cron.schedule('30 7 * * *', wrapCronJob('runWaGroupMatch', async (c) => { await runWaGroupMatch(c); }), { timezone: 'America/Costa_Rica' });
+
 // ─── SALES NAVIGATOR SEAT WATCH (fulfillment) ───────────────────────────────
 // Ron and Valeria, 2026-12-08: a Sales Navigator seat lasts 27 days and is
 // renewed by hand from the provider's Google Sheet, which only grows, so seats
@@ -26049,6 +26124,7 @@ const STATIC_CRON_SCHEDULES = {
   runWaUnansweredDaily:         '0 8 * * 1-5',
   runWaWeeklyReport:            '15 8 * * 1',
   checkWaListenerHealth:        '*/10 * * * *',
+  runWaGroupMatch:              '30 7 * * *',
   runSalesNavSeatWatch:         '10 8 * * 1-5',
   runApptDeletionSweep:         '20 7,10,13,16,19 * * *',
   runAutoStrikeMover:           '0 7,9,11,13,15,17,19,21 * * *',
@@ -28064,6 +28140,25 @@ slack.event('reaction_added', async ({ event }) => {
       } catch (caErr) {
         if (!String(caErr.message || '').includes('channel_not_found')) console.log('client-attention reaction pre-route miss:', caErr.message);
         // fall through: this reaction belongs to another route
+      }
+    }
+
+    // Route -0.45: WhatsApp group question in Ron's DM (✅ switch on, ❌ leave
+    // off), identified by message metadata. Ahead of Route 0/1, which swallow
+    // DM ✅ with no matching metadata. Falls through untouched on any miss.
+    if (String(event.item.channel || '').startsWith('D') &&
+        (CAMPAIGN_APPROVE_EMOJIS.has(baseEmoji) || CAMPAIGN_SKIP_EMOJIS.has(baseEmoji))) {
+      try {
+        const hist = await slack.client.conversations.history({
+          channel: event.item.channel, latest: event.item.ts, limit: 1, inclusive: true, include_all_metadata: true,
+        });
+        const msg = hist.messages && hist.messages[0];
+        if (msg && msg.ts === event.item.ts && msg.metadata?.event_type === WA_GROUP_MATCH_EVENT && msg.metadata.event_payload) {
+          await handleWaGroupMatchReaction(event, baseEmoji, msg, msg.metadata.event_payload);
+          return;
+        }
+      } catch (wgErr) {
+        console.log('wa group match reaction pre-route miss:', wgErr.message);
       }
     }
 
