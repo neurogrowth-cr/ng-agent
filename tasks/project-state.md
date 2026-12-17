@@ -1748,3 +1748,11 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - Rules (Ron, 2026-12-15): unanswered = no team message in the group by 18:00 CR the same working day (after 18:00 or weekend: 18:00 next working day). Team = `wa.team_numbers` (Ron, Valeria, Gerald, Jose, setter number) plus `from_me`. Posts go to #ng-marktech-internal when live.
 - Ships in dry run: `WA_REPORTS_MODE=dry` (default) sends both posts to Ron's DM. Going live waits for the team list to hold all five numbers. Kill switches `WA_REPORTS=off`, `WA_HEALTH_WATCH=off`.
 - Weekly client voice: Haiku reads client messages only (no phone numbers or ids); a quote not found in that client's messages is dropped. Medians hidden below 7 answers, quiet groups after 14 days of history.
+
+## 2026-12-17: Max matches new WhatsApp groups to active clients (#643)
+
+- New `runWaGroupMatch` (daily 07:30 CR), logic in `lib/waGroupMatch.js`, test `test/wa-group-match.test.js`, recipe `~/automations/ops/recipes/wa-group-match.md`. Kill switch `WA_GROUP_MATCH=off`.
+- Switched-off `wa.groups` are compared with active portal clients. One strong unique match (2+ words of the client name, our naming and common business words ignored) on a client with no group on: switched on and linked, DM to Ron. A weaker or shared match on a group first seen in the last 24 h: DM question, Ron's ✅ switches it on (reaction Route -0.45, metadata `wa_group_match`), ❌ leaves it off. Sales-style names ("X Neurogrowth") never get a one-word question. Mondays the DM lists active clients with no group.
+- Max now writes to `wa.groups` (only `monitored` and `client_dashboard_id`, only rows still off).
+- Calibration on the 52 hand matches: 48 automatic and right, 3 questions, 1 missed (BVS vs Buena Vista Solutions), 0 wrong.
+- ng-sentinel `WA_GROUP_KEYWORDS` now includes `neurogrowth` so "<client> - Neurogrowth" groups become candidates (171 candidates, 52 on).
