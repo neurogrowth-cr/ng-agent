@@ -36,7 +36,7 @@ check('words: accents and case folded', m.words('LOGÍSTICA').join(',') === 'log
 const groups = [
   g('g1', 'Mariana Quesada - Acme Logistica - LinkedIn Flywheel'),        // strong, unique -> auto c1
   g('g2', 'Pablo Rojas - Linkedln Flywheel', { created_at: old }),        // strong for c4, old -> auto (auto ignores age)
-  g('g3', 'Quesada x Neurogrowth - Linkedln Flywheel'),                   // one word, two clients -> ask
+  g('g3', 'Quesada - Linkedln Flywheel'),                   // one word, two clients -> ask
   g('g4', 'Andrea Solano x NeuroGrowth - LinkedIn Flywheel'),             // no match -> nothing
   g('g5', 'Orbita - Luis Mora - LinkedIn Flywheel'),                      // single-word client, 5+ letters -> auto c5
   g('g6', 'Bosque Verde - Ana Ruiz - LinkedIn Flywheel'),                 // c2 already has a group on -> ask
@@ -51,6 +51,10 @@ check('ask: g3 (shared word) and g6 (client already covered) only', askIds === '
 check('ask: g3 offers both Quesada clients', plan.ask.find((a) => a.group.group_id === 'g3').options.length === 2);
 check('ask: g6 says the client already has a group', plan.ask.find((a) => a.group.group_id === 'g6').why === 'that client already has a group on');
 check('nothing for a sales group (g4) or an old weak group (g7)', !autoIds.includes('g4') && !askIds.includes('g4') && !askIds.includes('g7'));
+
+const sales = m.planGroupMatches([g('s1', 'Ana Quesada X Neurogrowth'), g('s2', 'Luis Rojas - Neurogrowth Prospectos'), g('s3', 'Mariana Quesada X Neurogrowth')], clients, since);
+check('sales: one-word match on a sales group is never asked', !sales.ask.some((a) => a.group.group_id === 's1' || a.group.group_id === 's2'));
+check('sales: a two-word match on a sales group still switches on', sales.auto.some((a) => a.group.group_id === 's3' && a.client.id === 'c1'));
 
 const twice = m.planGroupMatches([g('a', 'Mariana Quesada Acme'), g('b', 'Acme Logistica Mariana')], clients, since);
 check('auto: one automatic group per client per run, the second is asked', twice.auto.length === 1 && twice.ask.length === 1);
