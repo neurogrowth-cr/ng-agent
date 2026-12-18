@@ -1756,3 +1756,13 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - Max now writes to `wa.groups` (only `monitored` and `client_dashboard_id`, only rows still off).
 - Calibration on the 52 hand matches: 48 automatic and right, 3 questions, 1 missed (BVS vs Buena Vista Solutions), 0 wrong.
 - ng-sentinel `WA_GROUP_KEYWORDS` now includes `neurogrowth` so "<client> - Neurogrowth" groups become candidates (171 candidates, 52 on).
+
+## 2026-12-17: VoC reads the closers by email, not the Fathom team "Sales" (#645)
+
+- Why: `marketing_voc` got no sales calls after 2026-11-23. `runVocExtraction` listed `teams[]=Sales`, and that Fathom team has no members since Jose left the paid plan (about 2026-11-26); Ron was never in it, so his calls never reached the table (all 88 rows were Jose's). Runs of Dec 1, 7 and 14 ended "ok" with 0 candidates.
+- `FATHOM_EXTRA_ACCOUNTS` set on ng-pm-MAX 2026-12-17 (20:22 CR) with Jose's two entries, copied from ng-sales-REVI.
+- Team key now asks `recorded_by[]` for the `CLOSER_SLACK` emails minus extra-account owners (`vocTeamRecorders`, `vocKeepRecordedBy`). Page cap 10 to 40.
+- `vocIsSalesCall`: title rule, or `revi.call_ledger` `track = sales` (covers "Impromptu Google Meet Meeting"). Ledger read failure falls back to titles.
+- Blind-run alert to the agent channel: zero sales calls in the 45-day lookback, or a Fathom side that could not be listed.
+- Backlog at merge: 27 sales calls since 2026-11-20 (Ron 14, Jose 10, 3 Jose calls REVI left unclassified stay out). Cap is 20 per run, so two runs. Oldest expires from the lookback 2027-01-04.
+- Not verified live: that the team key lists Ron's recordings by `recorded_by[]`. First proof is the run of Monday 2026-12-21 02:00 CR.
