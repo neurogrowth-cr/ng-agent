@@ -13,7 +13,7 @@ const block = SRC.slice(
   SRC.indexOf('const VOC_TITLE_INCLUDE'),
   SRC.indexOf('// VoC extraction — Mondays 2:00 AM CR'),
 );
-const g = new Function(`${block}; return { vocIsSalesCallTitle, vocMeetingRecordingId, vocMeetingTranscriptText, vocProspectName, vocCountLabels, vocFormatCounts };`)();
+const g = new Function(`${block}; return { vocIsSalesCallTitle, vocIsSalesCall,vocMeetingRecordingId, vocMeetingTranscriptText, vocProspectName, vocCountLabels, vocFormatCounts };`)();
 
 const cases = [];
 const check = (name, got, want) => cases.push({ name, ok: JSON.stringify(got) === JSON.stringify(want), got, want });
@@ -34,6 +34,17 @@ check('1:1 review is excluded even with flywheel in title',
 check('filter is case-insensitive',
   g.vocIsSalesCallTitle('LINKEDIN FLYWHEEL BY NEUROGROWTH | Gustavo'), true);
 check('empty title is excluded', g.vocIsSalesCallTitle(''), false);
+
+// ── REVI's ledger rescues sales calls the title cannot name ──────────────────
+const ledgerSales = new Set(['207518232']);
+check('impromptu title passes when the ledger says sales',
+  g.vocIsSalesCall({ recording_id: 207518232, title: 'Impromptu Google Meet Meeting' }, ledgerSales), true);
+check('impromptu title the ledger does not know stays out',
+  g.vocIsSalesCall({ recording_id: 207302775, title: 'Impromptu Google Meet Meeting' }, ledgerSales), false);
+check('a sales title needs no ledger row',
+  g.vocIsSalesCall({ recording_id: 1, title: 'LinkedIn Flywheel - Sesión 1 a 1 - Ana Mora' }, new Set()), true);
+check('no ledger at all falls back to the title',
+  g.vocIsSalesCall({ recording_id: 207518232, title: 'Impromptu Google Meet Meeting' }, null), false);
 
 // ── Recording id resolution ──────────────────────────────────────────────────
 check('explicit recording_id wins', g.vocMeetingRecordingId({ recording_id: 804583955, url: 'https://fathom.video/calls/1' }), '804583955');

@@ -15016,6 +15016,15 @@ function vocIsSalesCallTitle(title) {
   if (!t.includes(VOC_TITLE_INCLUDE)) return false;
   return !VOC_TITLE_EXCLUDE.some(x => t.includes(x));
 }
+// A sales call by its title, or because REVI's call ledger already resolved the
+// recording to the sales track. Jose's calls started outside the calendar invite
+// are titled "Impromptu Google Meet Meeting": the title alone dropped 5 of his 10
+// sales calls between 2026-11-27 and 2026-12-15.
+function vocIsSalesCall(m, ledgerSalesIds) {
+  if (vocIsSalesCallTitle(m && m.title)) return true;
+  const rid = vocMeetingRecordingId(m || {});
+  return !!(rid && ledgerSalesIds && ledgerSalesIds.has(rid));
+}
 
 // Closers outside the paid Fathom team record on their own account (Jose since
 // 2026-11-26), which the team key cannot list: his sales calls stopped reaching
@@ -15048,13 +15057,32 @@ function vocMergeOwnMeetings(items, mine, owner) {
   }
   return items;
 }
+// Who the team key is asked about: the closers, minus the ones read through
+// their own account. The listing used to ask for the Fathom team "Sales", which
+// lost its last member when Jose left the paid plan (2026-11-26) and never held
+// Ron: three weekly runs found 0 candidates and Ron's calls never reached the VoC.
+function vocTeamRecorders(closerEmails, extraAccounts) {
+  const owners = new Set((extraAccounts || []).map((a) => a.owner));
+  const out = [];
+  for (const e of closerEmails || []) {
+    const email = String(e || '').trim().toLowerCase();
+    if (email.includes('@') && !owners.has(email) && !out.includes(email)) out.push(email);
+  }
+  return out;
+}
+function vocKeepRecordedBy(items, emails) {
+  const keep = new Set(emails || []);
+  return (items || []).filter((m) => keep.has(vocRecorderEmail(m)));
+}
 
-async function vocFetchMeetingsWithKey(key, sinceISO, salesTeamOnly) {
+const VOC_FATHOM_MAX_PAGES = 40;
+
+async function vocFetchMeetingsWithKey(key, sinceISO, recordedBy) {
   const items = [];
   let cursor = null;
-  for (let page = 0; page < 10; page++) {
+  for (let page = 0; page < VOC_FATHOM_MAX_PAGES; page++) {
     const params = new URLSearchParams();
-    if (salesTeamOnly) params.append('teams[]', 'Sales');
+    for (const email of recordedBy || []) params.append('recorded_by[]', email);
     params.set('created_after', sinceISO);
     params.set('include_transcript', 'true');
     if (cursor) params.set('cursor', cursor);
@@ -15073,18 +15101,44 @@ async function vocFetchMeetingsWithKey(key, sinceISO, salesTeamOnly) {
   return items;
 }
 
-// The team's Sales listing, then each closer's own account. A failing personal
-// key is logged and skipped: it never costs the team's calls.
+// The closers' recordings under the team key, then each closer's own account.
+// One side failing never costs the other: the failure is returned in `problems`
+// for the run to announce, and the rest of the calls keep flowing.
 async function vocFetchFathomMeetings(sinceISO) {
-  const items = await vocFetchMeetingsWithKey(process.env.FATHOM_API_KEY, sinceISO, true);
-  for (const acct of vocParseExtraAccounts(process.env.FATHOM_EXTRA_ACCOUNTS, Object.keys(CLOSER_SLACK))) {
+  const closers = Object.keys(CLOSER_SLACK);
+  const extras = vocParseExtraAccounts(process.env.FATHOM_EXTRA_ACCOUNTS, closers);
+  const teamRecorders = vocTeamRecorders(closers, extras);
+  const problems = [];
+  let items = [];
+  if (teamRecorders.length) {
     try {
-      vocMergeOwnMeetings(items, await vocFetchMeetingsWithKey(acct.key, sinceISO, false), acct.owner);
+      items = vocKeepRecordedBy(await vocFetchMeetingsWithKey(process.env.FATHOM_API_KEY, sinceISO, teamRecorders), teamRecorders);
     } catch (err) {
-      console.warn(`VoC: Fathom account of ${acct.owner} could not be listed:`, err.message);
+      console.warn('VoC: the team Fathom key could not list the closers:', err.message);
+      problems.push('team key: ' + err.message);
     }
   }
-  return items;
+  for (const acct of extras) {
+    try {
+      vocMergeOwnMeetings(items, await vocFetchMeetingsWithKey(acct.key, sinceISO, null), acct.owner);
+    } catch (err) {
+      console.warn(`VoC: Fathom account of ${acct.owner} could not be listed:`, err.message);
+      problems.push(acct.owner + ': ' + err.message);
+    }
+  }
+  return { items, problems };
+}
+
+// Recordings REVI's call ledger resolved to the sales track. A failed read
+// leaves the title rule on its own; it never stops the run.
+async function vocLedgerSalesIds(sinceISO) {
+  try {
+    const rows = await reviGetCallLedgerSince(sinceISO);
+    return new Set(rows.filter((r) => r.track === 'sales' && r.fathom_recording_id).map((r) => String(r.fathom_recording_id)));
+  } catch (err) {
+    console.warn('VoC: revi.call_ledger could not be read, titles only:', err.message);
+    return new Set();
+  }
 }
 
 function vocMeetingRecordingId(m) {
@@ -15156,9 +15210,20 @@ async function runVocExtraction() {
   if (exErr) throw new Error('marketing_voc read failed: ' + exErr.message);
   const existing = new Set((existingRows || []).map(r => r.fathom_recording_id));
 
-  const meetings = await vocFetchFathomMeetings(sinceISO);
-  const candidates = meetings
-    .filter(m => vocIsSalesCallTitle(m.title))
+  const [{ items: meetings, problems }, ledgerSalesIds] = await Promise.all([
+    vocFetchFathomMeetings(sinceISO),
+    vocLedgerSalesIds(sinceISO),
+  ]);
+  const salesCalls = meetings.filter(m => vocIsSalesCall(m, ledgerSalesIds));
+  // Zero sales calls in the whole lookback is not a quiet week, it is a blind
+  // listing: say so, instead of logging "0 candidates" for three weeks.
+  if (problems.length || !salesCalls.length) {
+    await postToSlack(AGENT_CHANNEL, '⚠️ VoC extraction: ' + (salesCalls.length
+      ? 'part of Fathom could not be read, so some sales calls may be missing.'
+      : 'Fathom returned no sales calls for the last ' + VOC_LOOKBACK_DAYS + ' days. The VoC is blind until the closers\' recordings are reachable (FATHOM_API_KEY and FATHOM_EXTRA_ACCOUNTS on ng-pm-MAX).')
+      + (problems.length ? '\n' + problems.slice(0, 5).map(p => '• ' + String(p).slice(0, 200)).join('\n') : ''));
+  }
+  const candidates = salesCalls
     .filter(m => { const rid = vocMeetingRecordingId(m); return rid && !existing.has(rid); })
     .slice(0, VOC_MAX_EXTRACTS_PER_RUN);
 
