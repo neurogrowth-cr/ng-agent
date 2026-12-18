@@ -52,7 +52,8 @@ check('2c the cap keeps the oldest', o.shown.map(e => e.appt.id), ['a', 'b']);
 check('2d and counts the rest', o.overflow, 1);
 o = ol.orderForList(entries, Infinity);
 check('2e the run-once drain is uncapped', o.shown.length, 3);
-check('2f the daily cap is 15', ol.LIST_CAP, 15);
+check('2f the daily list has no cap', ol.LIST_CAP, Infinity);
+check('2g so the default shows every call', ol.orderForList(entries).overflow, 0);
 
 console.log('\nheaders');
 const es = ol.buildListHeader({ lang: 'es', count: 6, overflow: 0 });
