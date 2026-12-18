@@ -1792,3 +1792,14 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - Production still says no price by chat: `PLAYBOOK_RULES`, the drafter's fixed rules, `PRICE_RE` in `validateDraft()` and the Railway `GUARDIAN_FAQ`. Build step 1 of the spec changes them; until then Max escalates price questions as before.
 - Open for Ron: the blind read of 20 replies (a file on his Mac), the top of the price range (7,000 or 7,500), tú or usted in Instagram DMs, which calendar Max sends, the pass hours, the transcription provider for voice notes, and his go for one test booking by API (it writes to the production calendar).
 - Not verified: anything live. Step 0 judges single turns against the real history; a whole conversation carried by Max is only seen in shadow.
+
+## 2026-12-18: anomaly alerts became one plain daily pulse (#652)
+
+- Why: Ron's DM held six "Anomaly detected" messages for one good day. History in `agent_knowledge` (`anomaly:<metric>:<date>`): 483 alerts from 2026-05-09 to 2026-12-18, on 182 of 224 days; 229 were good news in the alarm format; only 180 distinct episodes (the rest repeated the day before); 28 were bad, strong and new.
+- `lib/anomalyPulse.js` (pure, `test/anomaly-pulse.test.js`): an episode opens at 2 sigma plus a minimum real change (`minDelta` per count metric), stays open down to 1.5 sigma, and is said once. A bad episode is sent again only when it grows a full sigma in a day or returns to normal. Good news is never re-sent.
+- `runAnomalyDetection` step 3 reads yesterday's stored rows, classifies each metric (`new`, `ongoing`, `worse`, `resolved`), stores every open episode as before, and step 4 sends ONE message per person: GOOD NEWS, KEEP AN EYE ON (with what to check), BACK TO NORMAL. Related metrics share one line. English for Ron, Spanish for everyone else. Nothing new means no message.
+- The stored row keeps the math (`baseline`, sigma, n) and no longer carries the Haiku sentence; `narrateAnomaly` is no longer called from the runner (the function is still in the file).
+- Unchanged: scrapers, baselines, the 21 metric keys, `ANOMALY_ROUTING`, the population floor, the 06:00 CR cron.
+- A new metric in `METRIC_REGISTRY` needs wording in `anomalyPulse.METRICS`; `test/anomaly-pulse-wiring.test.js` fails otherwise.
+- Not verified: a real 06:00 run. The first one is 2026-12-19; if yesterday's read fails, everything reads as new (louder, never silent).
+- Next (agreed with Ron, not built): a monthly block of the 3 to 5 episodes of the month in the first Friday recap, and ✅/❌ reactions on the pulse so Max learns what is useful.
