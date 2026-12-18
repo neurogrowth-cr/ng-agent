@@ -144,6 +144,7 @@ const portalPg = process.env.PORTAL_READONLY_DATABASE_URL
 const portalAccess = require('./lib/portalAccess');
 const neverSilent = require('./lib/neverSilent');
 const closerCalls = require('./lib/closerCalls');
+const noCallWins = require('./lib/noCallWins');
 const prospectNote = require('./lib/prospectNote');
 const teamPortalPg = process.env.ASK_READONLY_DATABASE_URL
   ? new Pool({
@@ -4612,9 +4613,12 @@ async function getCloserWeeklyStats(weekStartIso, weekEndIso) {
 
 // ─── CLOSER MONTHLY SCORECARD (shared view) ──────────────────────────────────
 // Reads public.closer_month_scorecard / closer_month_unattributed via the
-// read-only portal PG connection — the SAME Postgres views the portal's
+// read-only portal PG connection, the SAME Postgres views the portal's
 // /admin/closer-scorecard page uses (dash migration 20260813120000). Never
-// recompute these numbers in JS; the view is the single source of truth.
+// recompute these numbers in JS; the view is the single source of truth. The
+// one step on top, as in the dash route since dash #775: sales won without a
+// call move from closer_month_unattributed to the closer named on them
+// (lib/noCallWins.js, a copy of dash src/lib/revops-no-call-wins.ts).
 // REVI overlay join contract mirrors the dash API route
 // (src/app/api/revops/reports/closer-scorecard): same prospect email +
 // call_date within 36h of scheduled_start; recordings only UPGRADE
@@ -4657,19 +4661,11 @@ async function getCloserMonthlyScorecard(month, closerQuery) {
   const err = ensurePortalPg(); if (err) return err;
   if (!/^\d{4}-\d{2}$/.test(month || '')) return 'ERROR: month must be YYYY-MM, e.g. 2026-07.';
 
-  const { rows: allRows } = await portalPg.query(
+  const { rows: viewRows } = await portalPg.query(
     'SELECT * FROM closer_month_scorecard WHERE month = $1 ORDER BY calls_assigned DESC', [month]
   );
-  if (!allRows.length) return `No scorecard rows for ${month}.`;
-
-  const frag = (closerQuery || '').trim().toLowerCase();
-  const rows = frag ? allRows.filter(r => r.closer_id.includes(frag)) : allRows;
-  if (!rows.length) {
-    return `No closer matching "${closerQuery}" in ${month}. Closers with data: ${allRows.map(r => r.closer_id).join(', ')}`;
-  }
-
   const { rows: unRows } = await portalPg.query(
-    'SELECT outcomes, won, revenue FROM closer_month_unattributed WHERE month = $1', [month]
+    'SELECT outcomes, won, revenue, details FROM closer_month_unattributed WHERE month = $1', [month]
   );
 
   // Fails open: before the migration is applied (or if the read fails) nothing is
@@ -4680,6 +4676,20 @@ async function getCloserMonthlyScorecard(month, closerQuery) {
     closerAliases = buildCloserAliasMap(aliasRows);
   } catch (e) {
     console.warn('getCloserMonthlyScorecard: revops_closer_aliases unavailable, aliases not merged:', e.message);
+  }
+
+  // Sales closed without a call (dash #775, lib/noCallWins.js): a won sale whose
+  // carrier row names a closer is that closer's, in Won and revenue only, never in
+  // calls or rates. A closer with only such sales still gets a row.
+  const noCall = noCallWins.splitNoCallWins(unRows[0] || null, closerAliases);
+  const allRows = noCallWins.withNoCallWins(viewRows, noCall.byCloser, month);
+  const unattributedNote = noCallWins.unattributedLine(noCall.unattributed, month);
+  if (!allRows.length) return [`No scorecard rows for ${month}.`, unattributedNote].filter(Boolean).join('\n');
+
+  const frag = (closerQuery || '').trim().toLowerCase();
+  const rows = frag ? allRows.filter(r => r.closer_id.includes(frag)) : allRows;
+  if (!rows.length) {
+    return `No closer matching "${closerQuery}" in ${month}. Closers with data: ${allRows.map(r => r.closer_id).join(', ')}`;
   }
 
   // REVI overlay. CR is UTC-6 with no DST, so the CR month is a fixed UTC interval.
@@ -4756,7 +4766,9 @@ async function getCloserMonthlyScorecard(month, closerQuery) {
     // no_shows that were cancelled and never rebooked. Absent on an older view.
     const cancelledNote = Number(r.cancelled_no_shows) > 0 ? ` (${r.cancelled_no_shows} of them cancelled and never rebooked)` : '';
     lines.push(`• Showed: ${r.showed} | No-shows: ${r.no_shows}${cancelledNote} | Qualified attended: ${r.qualified_attended} | Show rate: ${r.show_rate_pct != null ? r.show_rate_pct + '%' : 'n/a'}`);
-    lines.push(`• Won: ${r.won} | Lost: ${r.lost} | Follow-up: ${r.follow_up} | DQ: ${r.disqualified} | Close rate on shows: ${r.close_rate_on_shows_pct != null ? r.close_rate_on_shows_pct + '%' : 'n/a'} | Revenue: $${Number(r.revenue).toLocaleString()}`);
+    lines.push(`• Won: ${noCallWins.wonLabel(r)} | Lost: ${r.lost} | Follow-up: ${r.follow_up} | DQ: ${r.disqualified} | Close rate on shows: ${r.close_rate_on_shows_pct != null ? r.close_rate_on_shows_pct + '%' : 'n/a'} | Revenue: ${noCallWins.revenueLabel(r)}`);
+    const noCallLine = noCallWins.noCallNote(r);
+    if (noCallLine) lines.push(noCallLine);
     const ov = overlayByCloser[r.closer_id];
     if (ov) {
       let reviLine = `• REVI reality-check: ${ov.scored} recorded calls scored${ov.avgScore != null ? `, avg score ${ov.avgScore}` : ''}`;
@@ -4768,10 +4780,9 @@ async function getCloserMonthlyScorecard(month, closerQuery) {
       lines.push(`• CAVEAT: ${r.pending}/${r.calls_assigned} calls have no logged outcome — show/close rates are unreliable, and pending does NOT mean the call didn't happen.`);
     }
   }
-  if (unRows.length && Number(unRows[0].outcomes) > 0) {
-    const u = unRows[0];
+  if (unattributedNote) {
     lines.push('');
-    lines.push(`Unattributed outcomes in ${month} (no scheduled call to attach to — real results, credited to no closer): ${u.outcomes} outcomes, ${u.won} won, $${Number(u.revenue).toLocaleString()}.`);
+    lines.push(unattributedNote);
   }
   return lines.join('\n');
 }
@@ -8592,7 +8603,7 @@ const ALL_TOOLS = [
           { name: 'create_calendar_event', description: 'Create a new Google Calendar event on Ron\'s primary calendar and send invites to the attendees. Times must be ISO 8601 with timezone offset. Use only when no suitable existing event exists — prefer add_calendar_attendees for existing meetings.',                                                                                                                                                                                                                                    input_schema: { type: 'object', properties: { summary: { type: 'string', description: 'Event title.' }, startISO: { type: 'string', description: 'Start time, ISO 8601 with offset, e.g. 2026-04-24T10:00:00-06:00.' }, endISO: { type: 'string', description: 'End time, ISO 8601 with offset.' }, attendees: { type: 'array', items: { type: 'string' }, description: 'Attendee email addresses.' }, description: { type: 'string', description: 'Optional event description.' }, location: { type: 'string', description: 'Optional location or video link.' } }, required: ['summary','startISO','endISO'] } },
           { name: 'get_sales_intelligence', description: 'Query GHL-native RevOps sales data from Supabase (appointments + outcomes are truth since the 2026-07-23 GHL cutover; EOD self-reports retired; iClosed rows are frozen history). PROVENANCE (state this when asked, never invent people): GHL workflow webhooks POST to the dash.neurogrowth.io portal, which normalizes them into the revops_* tables; setter_claims/lead_posts are written by the ✋ claim flow in #ng-sales-goats — they ARE the channel data in structured form, so never recount from Slack messages. Use for: closer performance (Jose and Ron are the current closers; Jonathan Madriz departed 2026-07-19 and appears only in periods he worked — calls booked, show rate, sold, revenue, close rate from appointments + outcomes), setter performance (Sebastian is the only active setter; Oscar (departed 2026-10-31) and Josue appear in periods they set — calls booked, show rate, qualified attended calls from native setter attribution; Joseph, Debbanny and William (departed 2026-10-07) are historical and appear only in periods they worked), today\'s calls (with per-call setter — GHL records who booked each appointment), calls booked today (query "calls booked today" — authoritative BOOKED_CALLS_DATA block over the 9PM-to-9PM CR EOD window, the only correct source for the STRATEGY CALLS BOOKED section), prospect lookup by name, pipeline summary. Also "leads today" — authoritative count of new leads that arrived today and per-setter ownership (from lead_posts + setter_claims, NOT from Slack post text); always use this for the LEADS TODAY section instead of counting channel messages.', input_schema: { type: 'object', properties: { query: { type: 'string', description: 'Natural language query e.g. leads today, who booked the Andres Chavez call, how many calls today, close rate this month, Oscar bookings this week' } }, required: ['query'] } },
           { name: 'closer_calls_list', description: "Every sales call assigned to a closer in one month, ONE ROW PER CALL: date and hour (Costa Rica), prospect name, company, email, and the result (showed and how it ended, no-show, rescheduled, pending). Same rules as closer_monthly_scorecard, so the number of rows equals that closer's calls_assigned. Use it whenever someone asks for their calls, leads or appointments 'one by one', 'la lista', 'cada uno', 'con sus datos', or which calls are still pending an outcome. Do NOT rebuild this list with query_portal_db. No amounts.", input_schema: { type: 'object', properties: { month: { type: 'string', description: 'YYYY-MM, Costa Rica calendar month.' }, closer: { type: 'string', description: "Part of the closer's email or name, e.g. 'jose'. Omit for every closer." } }, required: ['month'] } },
-          { name: 'closer_monthly_scorecard', description: "Monthly per-closer scorecard from the shared closer_month_scorecard view — the SAME numbers as the portal page /admin/closer-scorecard, so never recompute month stats another way when asked for a closer's month. Returns calls assigned, outcomes logged, pending, showed, no-shows (a call cancelled and never rebooked counts as a no-show; a rescheduled call counts once, at its new time), qualified attended, won/lost/follow-up/DQ, show rate, close rate on shows, revenue, plus a REVI recording reality-check (calls that verifiably happened but were never logged, avg call score, no-show-vs-recording flags) and the month's unattributed outcomes. Months are America/Costa_Rica calendar months anchored on the call's scheduled time. When pending is high, always caveat that show/close rates are unreliable — pending does not mean the call didn't happen.", input_schema: { type: 'object', properties: { month: { type: 'string', description: "Month as YYYY-MM, e.g. 2026-07. For 'last month' compute from today's date in CR time." }, closer: { type: 'string', description: 'Optional closer email or name fragment (jose, ron, jonathan). Omit for all closers.' } }, required: ['month'] } },
+          { name: 'closer_monthly_scorecard', description: "Monthly per-closer scorecard from the shared closer_month_scorecard view: the SAME numbers as the portal page /admin/closer-scorecard, so never recompute month stats another way when asked for a closer's month. Returns calls assigned, outcomes logged, pending, showed, no-shows (a call cancelled and never rebooked counts as a no-show; a rescheduled call counts once, at its new time), qualified attended, won/lost/follow-up/DQ, show rate, close rate on shows, revenue, plus a REVI recording reality-check (calls that verifiably happened but were never logged, avg call score, no-show-vs-recording flags) and the month's unattributed outcomes. A sale won without a scheduled call (a referral, for example) is credited to the closer named on it: it shows in Won as '+N no call' and in the revenue closed, never in calls, show rate or close rate, and a closer with only such sales still gets a row. Only outcomes with no closer named are unattributed. Months are America/Costa_Rica calendar months anchored on the call's scheduled time. When pending is high, always caveat that show/close rates are unreliable: pending does not mean the call didn't happen.", input_schema: { type: 'object', properties: { month: { type: 'string', description: "Month as YYYY-MM, e.g. 2026-07. For 'last month' compute from today's date in CR time." }, closer: { type: 'string', description: 'Optional closer email or name fragment (jose, ron, jonathan). Omit for all closers.' } }, required: ['month'] } },
           { name: 'add_prospect_note', description: "Save a note on a SALES PROSPECT (a lead of the sales team, not a client). It is written on the prospect's GHL contact, signed with the name of who asked, where the closer and the setter read the contact's history. Use it when someone says 'pon en notas', 'agrega una nota', 'anota que...' about a lead or a call. Keep the person's words and facts; do not add anything they did not say. If several prospects match it saves NOTHING and returns them: ask which one. Only say the note was saved when the result starts with 'Saved'. For the result of a call use log_call_outcome; for a client's notes use update_portal_record.", input_schema: { type: 'object', properties: { prospect: { type: 'string', description: "The prospect's name or email." }, note: { type: 'string', description: 'The note to save, in the language the person used.' } }, required: ['prospect', 'note'] } },
           { name: 'log_call_outcome', description: "Log a sales-call outcome to the portal (revops_sales_outcomes) on EXPLICIT human instruction ONLY. Use when a closer or Ron states an outcome in their own words ('won 3500', 'that call was a no show', 'log Marco as lost') — typically replying to an outcome reminder/proposal DM. NEVER call this from your own inference, a REVI read, a transcript, or a report — if a human did not state the outcome in this conversation, do not call this tool. won REQUIRES revenue (the real closed amount; ask if not given — never guess). Writes are first-writer-wins: an existing outcome is never overwritten, the tool will tell you if one exists. Also promotes the prospect's pipeline status per the shared dash contract.", input_schema: { type: 'object', properties: { prospect: { type: 'string', description: 'Prospect email (preferred) or name fragment to find their appointment.' }, date: { type: 'string', description: 'Optional call date YYYY-MM-DD (CR time) to disambiguate when the prospect had multiple calls.' }, outcome: { type: 'string', enum: ['won', 'lost', 'follow_up', 'disqualified', 'no_show'], description: 'The outcome the human stated.' }, revenue: { type: 'number', description: 'Closed revenue in USD — required when outcome is won.' }, note: { type: 'string', description: 'Optional short context, e.g. who instructed it and why.' } }, required: ['prospect', 'outcome'] } },
           { name: 'create_notion_task',   description: 'Create a task in NeuroGrowth Notion. Operational/recurring tasks go to Operations Tracking. Project/strategic tasks go to Project Sprint Tracking.',                                                                                                                               input_schema: { type: 'object', properties: { title: { type: 'string' }, taskType: { type: 'string', description: 'operational (default) or project' }, priority: { type: 'string', description: 'P0 - Critical Customer Impact | P1 - High Business Impact | P2 - Growth & Scalability (default) | P3 - Strategic Initiatives' }, dueDate: { type: 'string', description: 'YYYY-MM-DD format (optional)' }, notes: { type: 'string', description: 'Additional context (optional)' }, customer: { type: 'string', description: 'Customer name (optional)' } }, required: ['title'] } },
