@@ -54,6 +54,7 @@ check('state: other channels ignored', q.threadState([msg('inbound', NOW - DAY, 
 check('interest: parses', q.parseInterest('ok {"interesado": true, "pregunto_precio": true}'), { interested: true, askedPrice: true });
 check('interest: missing field is null', q.parseInterest('{"pregunto_precio": true}'), null);
 check('interest: junk is null', q.parseInterest('no sé'), null);
+check('interest: reasoning first, JSON last', q.parseInterest('Analizo {mensaje 1}: pide info.\n{"interesado": true, "pregunto_precio": false}'), { interested: true, askedPrice: false });
 check('interest prompt carries the lead text', q.buildInterestPrompt(['Hola, cuánto cuesta']).includes('1. Hola, cuánto cuesta'), true);
 
 // ── decide / steps ──
