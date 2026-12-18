@@ -1831,3 +1831,7 @@ Docs only. Nothing built, nothing switched on, nothing sent to a lead. Decision 
 - Step 0 cost 16.57 dollars in all; 0.0086 dollars per lead turn on the final run.
 - Open for Ron: the blind read of 20 replies (rebuilt on the third pass, a file on his Mac), his go for one test booking by API on the production calendar, whether the casual voice also applies to the guardian drafts outside the pilot, and the two readings of the yes rule marked in section 12.
 - Not verified: anything live. How prospects really answer Max's calendar question, and whether the extra calls are held, are only seen in shadow and in the 30-day read.
+
+## 2026-12-18 (later): conversation owner pilot, the link on request
+
+Docs only. Ron confirmed one reading the spec had left open ([tasks/specs/guardian-conversation-owner.md](specs/guardian-conversation-owner.md), 4a and section 12; strategy plan of record, neurogrowth-cr/roi-rm-okr-reporting#257): when the prospect himself asks for the calendar or the link, Max sends it at once, with no second question ("Sí, de una vez"). The same edit corrects 4a, which still described the loose gate of the first run: our last message has to ask or offer the calendar link, and a deferral ("le aviso") is not a yes. Still Claude's reading: a yes inside a voice note counts.
