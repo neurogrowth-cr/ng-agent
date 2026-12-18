@@ -25774,6 +25774,94 @@ async function runBacklogReactivationOnce(correlationId) {
 cron.schedule('30 9 * * 1-5', wrapCronJob('runBacklogReactivation', async (c) => { await runBacklogReactivation(c); }, { timeoutMs: BACKLOG_REACT_RUN_TIMEOUT_MS }), { timezone: 'America/Costa_Rica' });
 console.log(`Registered static cron: backlog reactivation (30 9 * * 1-5) mode=${backlogReactMode()}`);
 
+// ─── WENT-QUIET FOLLOW-UP (weekdays 10:30 and 15:30 CR) ──────────────────────
+// Rules and the why in lib/quietFollowUp.js. A warm WhatsApp lead who went
+// quiet after a person answered gets up to three approved templates (day 2, 5,
+// 10 from our last message) through GHL workflow "Seguimiento en silencio": Max
+// writes the step and two free times into contact fields, then adds the tag.
+// Mode in agent_knowledge `quiet-followup:mode`: shadow (default: reads and
+// logs, sends nothing), live, or off. Going live is Ron's call.
+const quietFollowUp = require('./lib/quietFollowUp');
+const QUIET_MODE_KEY = 'quiet-followup:mode';
+let quietRunning = false;
+async function runQuietFollowUp(correlationId) {
+  if (quietRunning) return;
+  quietRunning = true;
+  try { return await runQuietFollowUpOnce(correlationId); }
+  finally { quietRunning = false; }
+}
+async function runQuietFollowUpOnce(correlationId) {
+  const now = Date.now();
+  const knowledge = await hotReadKnowledge([QUIET_MODE_KEY]);
+  const rawMode = String(knowledge.get(QUIET_MODE_KEY) || 'shadow').replace(/"/g, '').trim().toLowerCase();
+  const mode = ['off', 'shadow', 'live'].includes(rawMode) ? rawMode : 'shadow';
+  if (mode === 'off') return;
+  if (mode === 'live' && !quietFollowUp.inSendWindow(now)) return;
+  const clientEmails = await loadActiveClientEmails();
+  if (!clientEmails) throw new Error('client list unavailable (portal client_dashboards)');
+
+  const convos = await hotSearchConversations(now - quietFollowUp.CONFIG.lookbackMs, '&lastMessageDirection=outbound&lastMessageType=TYPE_WHATSAPP', 20);
+  const screened = convos.filter((c) => quietFollowUp.screen(c, now, { clientEmails }).keep);
+  const records = await hotReadKnowledge(screened.map((c) => quietFollowUp.knowledgeKey(c.contactId)));
+  const sent = {}, skips = {}, failed = [], done = [];
+  let classified = 0, sentCount = 0;
+  const cap = Math.min(quietFollowUp.CONFIG.perRun, quietFollowUp.CONFIG.perDay);
+  for (const c of screened) {
+    if (sentCount >= cap) { skips.cap = (skips.cap || 0) + 1; continue; }
+    const key = quietFollowUp.knowledgeKey(c.contactId);
+    try {
+      const messages = await ghlGetFullConversationMessages(c.id, 80);
+      const state = quietFollowUp.threadState(messages, { isAutomatedBody: strikeIsAutomatedBody });
+      let record = hotParse(records.get(key));
+      let d = quietFollowUp.decide({ state, record, now });
+      if (d.action === 'classify') {
+        const t0 = Date.now();
+        const res = await anthropic.messages.create({ model: MODEL_LIGHT, thinking: THINKING_OFF, max_tokens: 60, messages: [{ role: 'user', content: quietFollowUp.buildInterestPrompt(state.leadTexts) }] });
+        logLlmFromAnthropicResponse(res, Date.now() - t0, correlationId, 'quiet_followup_interest');
+        const interest = quietFollowUp.parseInterest((res.content || []).filter((b) => b.type === 'text').map((b) => b.text).join(''));
+        if (!interest) { skips.unread = (skips.unread || 0) + 1; continue; }
+        classified++;
+        record = quietFollowUp.newRecord(state, interest);
+        await upsertKnowledge('process', key, JSON.stringify(record), 'quiet_followup');
+        d = quietFollowUp.decide({ state, record, now });
+      }
+      if (d.action !== 'send') { skips[d.reason] = (skips[d.reason] || 0) + 1; continue; }
+      const labels = d.step.needsSlots ? await guardianFreeSlotLabels(now) : [];
+      if (d.step.needsSlots && labels.length < 2) { skips.no_slots = (skips.no_slots || 0) + 1; continue; }
+      if (mode === 'live') {
+        // Field first, then the tag: the tag starts the workflow, which branches on
+        // the step. The tag comes off first so the workflow fires again.
+        await ghlFetch(`https://services.leadconnectorhq.com/contacts/${c.contactId}/tags`, {
+          method: 'DELETE',
+          headers: { 'Authorization': `Bearer ${process.env.GHL_API_KEY}`, 'Version': '2021-07-28', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tags: [quietFollowUp.CONFIG.tag] }),
+        }, { label: `DELETE /contacts/${c.contactId}/tags (quiet)` });
+        for (const f of quietFollowUp.fieldUpdates(d.step, labels)) await ghlSetContactField(c.contactId, f.id, f.field_value);
+        await ghlAddContactTag(c.contactId, quietFollowUp.CONFIG.tag);
+        await upsertKnowledge('process', key, JSON.stringify(quietFollowUp.afterSend(record, d.step, now)), 'quiet_followup');
+        done.push({ contact: c.contactId, step: d.step.name });
+      }
+      sent[d.step.name] = (sent[d.step.name] || 0) + 1;
+      sentCount++;
+    } catch (err) {
+      failed.push(c.contactId);
+      console.error(`quiet-followup: ${c.contactId} failed:`, err.message);
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  const line = quietFollowUp.summaryLine({ mode, sent, skips, candidates: screened.length, classified });
+  logActivity({ event_type: 'quiet_followup', event_source: 'cron', action: 'quiet_followup_run', status: failed.length ? 'warning' : 'ok',
+    output: { mode, conversations: convos.length, candidates: screened.length, classified, sent, done, skips, failed }, correlation_id: correlationId });
+  // Shadow repeats the same leads every run, so it reports once a day (morning).
+  const shadowQuiet = mode === 'shadow' && new Date(now - 6 * 3600 * 1000).getUTCHours() >= 12;
+  if ((sentCount || failed.length) && !shadowQuiet) {
+    await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: failed.length ? `${line} ${failed.length} fallaron (ver logs).` : line })
+      .catch((e) => console.error('quiet-followup: DM failed:', e.message));
+  }
+}
+cron.schedule('30 10,15 * * 1-5', wrapCronJob('runQuietFollowUp', async (c) => { await runQuietFollowUp(c); }, { timeoutMs: 15 * 60 * 1000 }), { timezone: 'America/Costa_Rica' });
+console.log('Registered static cron: went-quiet follow-up (30 10,15 * * 1-5)');
+
 // ─── SETTER SCORECARD (Tue + Sat 07:00 CR, #ng-sales-goats) ────────────────────
 // Ron, 2026-11-12: one setter left, so the board compares Sebastián with his pay
 // targets and his own last week, not with other setters. Replaces the dynamic
