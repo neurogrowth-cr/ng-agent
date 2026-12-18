@@ -13632,20 +13632,17 @@ async function shouldReopenConfirmedCard(appointmentId) {
 // opts exist for the one-shot drain below (runOutcomeCardsOnceIfRequested) and
 // default to exactly the daily cron's behavior:
 //   onlyClosers     lowercased closer ids to include (null = everyone)
-//   perCloserCap    cards per closer this run (daily cap = outcomeList.LIST_CAP)
+//   perCloserCap    cards per closer this run (default outcomeList.LIST_CAP: no cap)
 //   skipEscalation  leave Ron's other-closer lines to the daily run, so a manual
 //                   drain on the same day does not report the same calls twice
 // Reminder cadence. Pure, extracted by test/outcome-reminder-window.test.js.
-// Fresh calls (up to 14 days old) are asked about every day.
-// Older ones never stop, but drop to once a week (Monday CR): the same stale
-// list every day is how a reminder stops being read.
+// Every call in the window is asked about every day, whatever its age (Ron,
+// 2026-12-17). Until then calls over 14 days old only came up on Mondays, and
+// that is how a month-old call sat forgotten between two Mondays.
 const OUTCOME_REMINDER_WINDOW_DAYS = 90;
-const OUTCOME_REMINDER_NIGHTLY_DAYS = 14;
-function isOutcomeReminderDueTonight(scheduledStartMs, nowMs, crWeekday, includeAll = false) {
+function isOutcomeReminderDueTonight(scheduledStartMs, nowMs) {
   const ageDays = (nowMs - scheduledStartMs) / 86400000;
-  if (ageDays > OUTCOME_REMINDER_WINDOW_DAYS) return false;
-  if (includeAll || ageDays <= OUTCOME_REMINDER_NIGHTLY_DAYS) return true;
-  return crWeekday === 'Monday';
+  return ageDays <= OUTCOME_REMINDER_WINDOW_DAYS;
 }
 
 async function runUnloggedOutcomeReminders(_correlationId, opts = {}) {
@@ -13666,10 +13663,8 @@ async function runUnloggedOutcomeReminders(_correlationId, opts = {}) {
     const { dueCalls: allDueCalls } = await fetchDueSalesCalls({
       cutoffIso: cutoff, sinceIso: since, label: 'Unlogged-outcome reminders',
     });
-    // The run-once drain asks about everything; the nightly run thins the old ones.
-    const crWeekday = new Date(now).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'America/Costa_Rica' });
     const dueCalls = allDueCalls.filter(a =>
-      isOutcomeReminderDueTonight(new Date(a.scheduled_start).getTime(), now, crWeekday, !!opts.includeAged));
+      isOutcomeReminderDueTonight(new Date(a.scheduled_start).getTime(), now));
 
     if (!dueCalls.length) {
       console.log('Unlogged-outcome reminders: no due calls in window.');
@@ -15482,7 +15477,6 @@ async function runOutcomeCardsOnceIfRequested() {
     onlyClosers: onlyClosers.length ? onlyClosers : null,
     perCloserCap: Infinity,
     skipEscalation: true,
-    includeAged: true,
   });
   await upsertKnowledge('process', key, `done|${new Date().toISOString()}`, 'outcome-run-once');
   console.log('Outcome cards run-once: done.');
