@@ -1774,3 +1774,12 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - The run-once drain (`OUTCOME_CARDS_RUN_ONCE`) now differs from the daily run only by closer scope and skipping Ron's other-closer lines. Last token used: `ron-2026-12-17` (Ron's 10 calls, done).
 - Open: GHL stage "Lost" with opportunity status still "open" sends no outcome webhook (workflow "Outcome: Generic Lost" last fired 2026-12-04). Fix belongs in GHL.
 - Not verified live: first uncapped list is the 09:00 CR run of 2026-12-18.
+
+## 2026-12-18: closer_monthly_scorecard credits a sale won without a call to its closer (#649)
+
+- Why: since dash #775 (2026-12-17) the portal page /admin/closer-scorecard credits a sale won without a scheduled call (an `opp:` carrier row with no `scheduled_start`) to the closer named on it. Max still read only the totals of `closer_month_unattributed`, so he called those sales unattributed and the closer's Won and revenue fell short of the page. A gap, not a design choice.
+- `lib/noCallWins.js` is the dash split (`src/lib/revops-no-call-wins.ts`): reads `closer_month_unattributed.details`, credits a won detail with a `closer_id` to the canonical closer (`revops_closer_aliases`), recomputes the unattributed rest, adds an empty row for a closer with only such sales. Test `test/no-call-wins.test.js`. Change it with the dash file.
+- `getCloserMonthlyScorecard`: Won reads "1 (+2 no call)", Revenue is the total closed with the split (calls, then without a call), one line says how many and for how much. Show and close rates stay calls only. The unattributed line lists only outcomes with no closer named. Tool description updated.
+- No database change.
+- Verified before merge: the function from `index.js`, run on live portal rows, matches the page for 2026-08 (Jose +1 no call), 2026-09 (Ron +1 no call) and 2026-12 (Ron +2 no call, unattributed 0).
+- Not verified live: a real Slack answer from Max after the Railway deploy.
