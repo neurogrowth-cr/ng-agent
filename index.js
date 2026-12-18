@@ -25816,7 +25816,7 @@ async function runQuietFollowUpOnce(correlationId) {
       let d = quietFollowUp.decide({ state, record, now });
       if (d.action === 'classify') {
         const t0 = Date.now();
-        const res = await anthropic.messages.create({ model: MODEL_LIGHT, thinking: THINKING_OFF, max_tokens: 60, messages: [{ role: 'user', content: quietFollowUp.buildInterestPrompt(state.leadTexts) }] });
+        const res = await anthropic.messages.create({ model: MODEL_LIGHT, thinking: THINKING_OFF, max_tokens: 300, messages: [{ role: 'user', content: quietFollowUp.buildInterestPrompt(state.leadTexts) }] });
         logLlmFromAnthropicResponse(res, Date.now() - t0, correlationId, 'quiet_followup_interest');
         const interest = quietFollowUp.parseInterest((res.content || []).filter((b) => b.type === 'text').map((b) => b.text).join(''));
         if (!interest) { skips.unread = (skips.unread || 0) + 1; continue; }
