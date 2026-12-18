@@ -1,13 +1,13 @@
 # Recipe: Pipeline guardian, conversation owner (pilot: Instagram DM ad leads)
 
 **Owner:** Ron   **Status:** draft (spec and step 0 only, nothing built, nothing switched on)
-**Written:** 2026-12-18   **Last verified:** 2026-12-18 (step 0 replay, section 10)
-**Decision:** strategy repo `docs/plan-of-record.md`, UPDATE 2026-12-18 "Max carries the whole pre-qualification chat for Instagram DM ad leads, as a pilot; Sebastián moves to triage calls". Builds on the guardian rulings of 2026-10-24, 11-17 and 11-24 and on `tasks/specs/pipeline-guardian-phase-a.md`.
+**Written:** 2026-12-18   **Last verified:** 2026-12-18 (step 0 replay, three passes, section 10)
+**Decision:** strategy repo `docs/plan-of-record.md`, UPDATE 2026-12-18 "Max carries the whole pre-qualification chat for Instagram DM ad leads, as a pilot; Sebastián moves to triage calls". Ron's rulings after reading step 0 are UPDATE 2026-12-18 (later) and are written into this spec (section 12 lists them). Builds on the guardian rulings of 2026-10-24, 11-17 and 11-24 and on `tasks/specs/pipeline-guardian-phase-a.md`.
 **Watched by:** `guardian_watchdog` (exists), extended with the rows of section 4b. Until those rows exist the recipe may run in `shadow` only.
 
 ## 1. Job
 
-Carry the whole pre-qualification chat with a new Instagram DM ad lead (greet, qualify, answer the price and the common questions, get the WhatsApp number) and end it in a booked call or in a phone number Sebastián calls. What Sebastián does by hand between calls today.
+Carry the whole pre-qualification chat with a new Instagram DM ad lead, on Instagram and on the sales WhatsApp number (greet, learn what the business is, answer the price and the common questions, get the WhatsApp number) and end it in a booked call or in a phone number Sebastián calls. What Sebastián does by hand between calls today.
 
 Sebastián's seat becomes the calls: the triage of what Max books and the numbers Max hands over.
 
@@ -16,10 +16,12 @@ Sebastián's seat becomes the calls: the triage of what Max books and the number
 | Field | Value |
 |---|---|
 | Scheduler | node-cron (ng-agent), declared in `STATIC_CRON_SCHEDULES`, through the recovery wrapper |
-| Expression | `*/5 7-21 * * *` for the owner pass (a lead in a live chat cannot wait 15 minutes); the guardian's own `*/15 8-20` is unchanged for everyone else. Hours are a proposal, [confirm] with Ron: one of Sebastián's model chats reached its booking between 20:00 and 22:00 CR, when the guardian is closed |
+| Expression | `*/5 * * * *` for the owner pass, every hour of every day: a prospect who writes is answered at the hour they write (Ron, 2026-12-18). What Max starts himself (the follow-ups of exit A, any reminder) goes out only between 08:00 and 20:00 CR: Ron accepted 07:00 to 22:00 and said it can be a little shorter, and 08:00 to 20:00 is the guardian's existing window. The guardian's own `*/15 8-20` is unchanged for everyone else |
 | Timezone | America/Costa_Rica |
 | Mode | `GUARDIAN_OWNER=off` (default) · `shadow` (what Max would send goes to Ron's DM, nothing to leads, Sebastián works as today) · `live` (Max sends) |
 | Segment | `GUARDIAN_OWNER_SEGMENT=ig_dm_ads`: open Appointment Setting cards whose first-touch ad (`lib/firstTouchAd.js`, GHL field "Anuncio de origen") belongs to the campaign "Final Boss Campaign - IG DM", created on or after the go-live date. No backfill of older chats |
+| Channels | Instagram and the sales WhatsApp number in GHL. The segment is defined by where the lead came from, not by the channel: the chat usually starts on Instagram and continues on WhatsApp once the lead gives a number. Free text only inside the 24 hours after the prospect's last message, on both. After that Instagram allows nothing; WhatsApp allows only an approved template, sent through a GHL workflow. For a lead who goes quiet that sender already exists: the went-quiet follow-up (#656, `lib/quietFollowUp.js`, four approved templates on day 2, 5 and 10, in shadow since 2026-12-18). The pilot does not build a second one: a pilot lead who goes quiet past the 24 hours falls to it. Reminders of a booked call are not Max's: they go out from the alerts number through dash |
+| Fit gate | `GUARDIAN_OWNER_FIT=open` (now: anyone with a business who shows interest goes to the call) · `strict` (the 1,500 dollar floor and companies-only reading of the first passes). Ron's call, 2026-12-18: loose while the calendar has room, tightened by him when it fills |
 | Kill switch | `GUARDIAN_OWNER=off` stops the pilot alone in one deploy; `GUARDIAN_DISABLED=true` stops the whole guardian; the tags `guardian-off` and `personal` stop it for one contact; a person writing in the chat stops it for that chat (step 2) |
 | Expiry | none. Retirement is Ron's call, in chat. |
 
@@ -29,15 +31,15 @@ Sebastián's seat becomes the calls: the triage of what Max books and the number
 |---|---|---|---|---|
 | 1 | Population: pilot-segment cards with a lead message waiting, or a follow-up due | new `lib/guardianOwner.js` `selectOwned()`; data through the guardian's existing conversation and opportunity reads | GHL conversations, opportunities, contact `attributionSource`, `guardian_conversations` | nothing |
 | 2 | Screen: everything `guardianScreen()` drops today, plus **human takeover**: a message sent by a person (not Max AI, not a workflow) after Max's last message pauses Max in that chat for 24 hours | `guardianScreen()` plus new `humanTookOver(messages, maxUserId)` | thread | `guardian_conversations.state = human_took_over` |
-| 3 | Read the thread, voice notes included: inbound audio (`.mp4` on Instagram, `.ogg` on WhatsApp, both downloadable from the GHL attachment URL) is transcribed and enters the thread as `[audio transcrito] ...`; cached per message id; a note longer than 10 minutes or a failed transcription goes to Sebastián as today. Images and files still go to Sebastián | new `lib/voiceNotes.js`. Provider [confirm]: in step 0 Whisper ran on the Mac; in production the choice is the OpenAI transcription API (Max's `.env` already names `OPENAI_API_KEY`) or keeping audio with Sebastián | GHL attachments | `agent_knowledge` key `guardian:audio:<messageId>` (the text, 30 days) |
-| 4 | Understand and write, one model call (the answer must parse: 2% came back as prose in step 0, so the call restates the format on its one retry): what is already known of the ladder (what they sell, to whom, what they charge, how clients arrive, who decides), fit, whether they want the call, confidence 0 to 100, the step, and the message | `buildOwnerPrompt()` pure, `MODEL_AGENT` with `THINKING_OFF`; prompt as replayed in step 0 (`paso0/scripts/replay.js`, to move into the lib with its tests) | step 3, FAQ, the approved price range | nothing |
+| 3 | Read the **whole** conversation, from its first message, every time (Ron, 2026-12-18): the messages endpoint is paged until it is exhausted and the owner prompt gets all of it. The guardian's `THREAD_MAX_MESSAGES` (80) and the 20-message reader do not apply in owner mode (the longest chat in step 0 had 72 messages). Voice notes included: inbound audio (`.mp4` on Instagram, `.ogg` on WhatsApp, both downloadable from the GHL attachment URL) is transcribed and enters the thread as `[audio transcrito] ...`; cached per message id; a note longer than 10 minutes or a failed transcription goes to Sebastián as today. Images and files still go to Sebastián | new `lib/voiceNotes.js`. Provider: the OpenAI transcription API (Ron, 2026-12-18; Max's `.env` already names `OPENAI_API_KEY`). GHL gives no transcript: checked 2026-12-18, a voice note comes back with an empty `body`, one attachment and no transcript field on both channels; what the team reads is a feature of the phone apps. In step 0 Whisper ran on the Mac | GHL attachments | `agent_knowledge` key `guardian:audio:<messageId>` (the text, 30 days) |
+| 4 | Understand and write, one model call (the answer must parse: 2% came back as prose in step 0, so the call restates the format on its one retry): what is already known of the ladder (what they sell, to whom, what they charge, how clients arrive), whether there is a business at all (`tiene_negocio`), whether they want the call, confidence 0 to 100, the step, and the message | `buildOwnerPrompt()` pure, `MODEL_AGENT` with `THINKING_OFF`; prompt as replayed in the third pass of step 0 (`paso0/scripts/replay.js`, to move into the lib with its tests). Its voice section is Kai's: the casual style and the paragraph rule of ng-automation `lib/writing-style.js`, and the craft rules of `lib/reply-playbook.js` | step 3, FAQ, the approved price range | nothing |
 | 5 | Decide, in code, over the model's step (table 3.1): the guards a model must not be trusted with | `ownerDecision()` pure | step 4, thread, contact | one `guardian_actions` row, kind `owner` |
-| 6 | Check the message: `validateOwnerMessage()` (section 4a), then the existing second read (`guardianReview`). A message that fails twice is not sent: the chat goes to Sebastián with the draft as a suggestion | `validateDraft()` extended; `buildReviewPrompt()` as is | step 4 | `guardian_actions.problems` |
+| 6 | Finish the message in code, the way Kai does (`finalizeOwnerMessage()`: lowercase opening unless the first word is a name, a capital after every sentence end, a block of 200+ characters split into paragraphs; a port of Kai's `applyWritingStyle` and `formatParagraphs`). Then check it: `validateOwnerMessage()` (section 4a), then the existing second read (`guardianReview`). A message that fails twice is not sent: the chat goes to Sebastián with the draft as a suggestion | `validateDraft()` extended; `buildReviewPrompt()` as is | step 4 | `guardian_actions.problems` |
 | 7 | Send through GHL on the lead's channel, inside Meta's window, never when ours is the newest message unless a follow-up is due; assign contact and card to "Max AI" | the guardian's send path and `guardian_claim_send` | row, window | `guardian_actions.status = sent`; `guardian_conversations` counters |
-| 8 | Exit A, calendar (step 1 of the pilot): after the lead says yes, save the phone and email given in chat on the SAME contact, send the team calendar, and follow up until an appointment exists on the contact: at 2 hours, the next morning, and at 2 days, by WhatsApp when the number is known | `ownerFollowUp()`; `GET /contacts/{id}/appointments` | GHL | follow-up rows; `state = booked` when the appointment appears |
+| 8 | Exit A, calendar (step 1 of the pilot), in three moves that never share a message: (a) Max says the next step is a short call and asks whether it is fine to send the calendar link so they book; (b) only after the prospect's yes in the conversation (`calendarGate()`, section 4a), Max saves the phone and email given in chat on the SAME contact and sends the team calendar, `linkedin-flywheel-appointment` (Ron, 2026-12-18); (c) Max follows up until an appointment exists on the contact: at 2 hours and the next morning as free text inside the 24 hours, between 08:00 and 20:00 CR, by WhatsApp when the number is known; past the 24 hours the went-quiet follow-up (#656) takes it with its approved templates | `calendarGate()` pure; `ownerFollowUp()`; `GET /contacts/{id}/appointments` | GHL | follow-up rows; `state = booked` when the appointment appears |
 | 9 | Exit A, booking (step 2, after the test in section 6): Max offers two real free times (`pickTwoSlots`), the lead picks, Max creates the appointment on the same contact and confirms in chat | `POST /calendars/events/appointments` | GHL calendar | appointment; `state = booked` |
 | 10 | Exit B, phone: Max asks only for the number and says Sebastián will call; the number is saved on the contact; Sebastián gets the handoff card (3.2) | `formatHandoffCard()` | row, ficha | Slack DM; `state = handed_off` |
-| 11 | Exit C and D: the short honest close for a lead who does not fit; the guardian's existing stop for unsubscribe, angry, legal, sensitive, client | `decideAction()` stop path as is | - | `guardian-off` tag on a stop |
+| 11 | Exit C and D: the short honest close, only for someone with no business at all while the fit gate is `open`; the guardian's existing stop for unsubscribe, angry, legal, sensitive, client | `decideAction()` stop path as is | - | `guardian-off` tag on a stop |
 | 12 | Ficha: the ladder fields Max collected are written as a note on the contact, in the FICHA DE TRIAGE layout (`lib/triageFicha.js` reads it), so the call starts with the blanks already filled | `formatFichaNote()` | step 4 | GHL contact note |
 | 13 | Daily lines in the 18:00 digest and one morning DM to Ron in the first live week with every chat Max carried the day before | `formatDigest()` extended | both tables | Slack DM |
 
@@ -49,18 +51,21 @@ Sebastián's seat becomes the calls: the triage of what Max books and the number
 | A person wrote in the chat after Max | nothing for 24 hours; Max resumes only if the lead writes and nobody answers in 1 hour |
 | Image or file, or audio that could not be transcribed | card to Sebastián, no message |
 | Nothing to answer (thanks, emoji, a business auto-reply, "I will let you know") | wait; at most a one-line close |
-| A ladder field is missing and the lead is engaged | ask the next one, one per message. Each ladder question is asked once per conversation; the ladder decides, it is not a form |
+| A ladder field is missing and the lead is engaged | ask the next one, one per message. Each ladder question is asked once per conversation. The ladder prepares Sebastián's call; it is not a filter and not a form |
 | The lead says yes to the call, asks for the calendar, asks to be called or offers a time | straight to exit A or B. No further qualifying question, even with ladder fields missing (step 0: Max kept asking the price after the yes) |
 | Price question | the approved range, then the next step |
 | Question the FAQ answers | answer in one or two sentences, then the next step |
 | Question outside the FAQ | exit B (phone). Never a guess |
-| Sells to companies or to professionals with a business, the lead wants to move, confidence 80 or more | exit A: propose the call and ask whether they will book if Max sends the calendar; the link only after the yes. What they charge may still be missing: Sebastián closes it on the call |
-| Ladder done and confidence 40 to 79, or the lead asks to talk, or an objection repeats | exit B: ask for the number, Sebastián calls |
-| Borderline fit: charges 1,000 to 1,500 dollars, gives a range that reaches 1,500, sells to consumers at a high price (real estate, investors, premium mentoring), or has a small line for companies | exit B, never a no-fit close. Doubt is settled by Sebastián's call, not by closing (step 0: the first pass closed 8 of 26 leads who really booked) |
-| Clear and beyond doubt: sells only to consumers under 1,000 dollars per sale with no line for companies, or has no offer and no clients | exit C: honest close, after one question on whether they sell or want to sell to companies (Sebastián's own move in the chats) |
+| Has a business and shows interest; Max knows what they sell and to whom; confidence 70 or more | exit A, move (a): say the next step is a short call (30 minutes, no cost, on their case) and ask whether it is fine to send the calendar link so they book. No link in this message. What they charge and how clients arrive may still be missing: Sebastián covers it on the call |
+| The prospect answers yes to the calendar question, or asks for the link or the calendar himself | exit A, move (b): send the team calendar and ask them to confirm here once booked |
+| The prospect says yes to "a call" but nobody has asked the calendar question yet, or the answer is not a clear yes ("let me see", "later") | ask the calendar question; no link (Ron, 2026-12-18: the link never goes out before their yes to booking it) |
+| Confidence below 70 with the ladder done, or the lead asks to talk, or an objection repeats, or it is unclear whether there is a business | exit B: ask for the number, Sebastián calls |
+| Has a business that looks like a poor fit: sells to consumers, charges little, direct sales, a shop, just starting | exit A, or exit B when Max doubts. Never a close while the fit gate is `open` (Ron, 2026-12-18: "we need volume"; step 0: the first pass closed 8 of the 26 leads who really booked). Max does not decide that LinkedIn will not work for them: Sebastián does, on the call |
+| No business at all, beyond doubt: a job seeker, a student, a vendor selling to us, the wrong chat, or says so himself | exit C: the short honest close, door open. Checked in code: the close needs `tiene_negocio = no` |
 | A call was already proposed, agreed or booked with this lead | exit C is blocked in code: confirm, or exit B |
 | Instagram or Messenger lead with no WhatsApp on the contact | the number is asked when Max proposes the call or offers Sebastián's call, never in the first message |
-| The model asks for the calendar link before a yes, or names a time not in the free-slot list, or sends a second message in a row | blocked in code; the row is marked and nothing is sent |
+| The message carries the calendar link and `calendarGate()` finds no yes from the prospect | blocked in code; one rewrite that asks the calendar question instead |
+| The model names a time not in the free-slot list, or sends a second message in a row | blocked in code; the row is marked and nothing is sent |
 | 12 messages from Max with no exit | exit B |
 
 ### 3.2 Handoff card (step 10), Slack DM to Sebastián
@@ -81,33 +86,40 @@ Reminders in the card's thread at 30 and 120 minutes. A card with no reaction af
 
 ### 4a. Structural contract (machine-checkable)
 
-Every message Max sends in owner mode MUST pass `validateDraft()` as it is today (Spanish, at most 300 characters on chat, no emoji, no opening ¿ or ¡, at most one exclamation mark, none of the banned words, no template phrases, no placeholder, no link outside the approved set), and in addition:
+Every message Max sends in owner mode MUST pass `validateDraft()` as it is today (Spanish, no emoji, no opening ¿ or ¡, at most one exclamation mark, none of the banned words, no template phrases, no placeholder, no link outside the approved set), with the owner length rule in place of the 300 character cap, and in addition:
 
-- A figure of four digits or more appears only inside the approved price line, matched by `/de 3[.,]?000 a 7[.,]?000 d[oó]lares/` (the 1,500 and 1,000 of the honest close are the only other figures allowed). Max never repeats a figure the lead gave and never writes a dollar sign.
+- **The yes before the link (Ron, 2026-12-18).** The calendar link appears only when `calendarGate(thread)` is true: (a) our messages right before the prospect's waiting messages name the calendar or the link without carrying it (people often type that question without its mark), and the waiting messages hold a yes (`sí`, `claro`, `dale`, `de acuerdo`, `perfecto`, `ok`, `por favor`, `adelante`, `me parece`, `está bien` and the like) with no "not yet" (`todavía no`, `luego le aviso`, `déjeme`, a leading `no`); or (b) the waiting messages ask for the link or the calendar themselves; or (c) the link was already sent earlier in this thread. A yes inside a transcribed voice note counts. Interest, or a yes to "a call", does not.
+- **Length and paragraphs (Kai's rule).** At most 450 characters and 4 paragraphs; no paragraph over 260 characters; a message of 200 characters or more with two or more sentences carries a blank line between paragraphs, with the closing question alone in the last one. One or two short sentences (under 160 characters) stay in one block. No bullet lists, no headings.
+- **Casual opening (Kai's rule).** The first word is lowercase unless it is the prospect's name or a proper name; a capital follows every period and question mark.
+- **The close needs no business.** Step `cierre_no_califica` is valid only with `tiene_negocio = no`.
+- **No conditions put to the prospect.** While the fit gate is `open` the message never says from what amount the system works, that it is only for those who sell to companies, or that their case does not fit. The "Calificación" section of the FAQ ("solo B2B califica", "califica desde 1,500 dólares") is not passed to the owner prompt: in the first run of the third pass it was, and Max repeated the 1,500 floor to prospects.
+- **Nothing about our own machinery.** No mention of automatic messages, of a system that writes, or of an error of ours.
+
+- A figure of four digits or more appears only inside the approved price line, matched by `/de 3[.,]?000 a 7[.,]?500 d[oó]lares/` (top of the range 7,500: Ron, 2026-12-18). No other figure of four digits or more is allowed. Max never repeats a figure the lead gave and never writes a dollar sign.
 - The price line appears only when the lead's waiting messages ask the price (step `precio`).
 - The calendar link appears only in step `enviar_calendario`, and that step always carries it.
 - No claim of having looked at the lead's profile, page or LinkedIn, or of having opened a link, file or video the lead sent: `/(revis[eé]|vi|estuve viendo) (su|tu) (perfil|p[aá]gina|linkedin|sitio|web)/` and `/(ya )?lo vi\b|lo revis[eé]\b/` must not match. Max says the team reviews it before the call.
-- One register per message: no usted form in a tú chat, no tú form in an usted chat, no voseo. Max speaks of himself in the masculine.
+- Register: usted by default; the form the team already used when Max takes over a chat (Ron, 2026-12-18). One register per message: no usted form in a tú chat, no tú form in an usted chat, never voseo (any `-ás`, `-és`, `-ís` present form or `contame`-type imperative). Max speaks of himself in the masculine.
 - At most one question mark outside the qualification template (the greeting "cómo le va?" does not count).
 - No request for a number the contact already has.
 - A stop writes nothing.
 
 Every handoff card MUST contain, each non-empty after its label: `📞 Llamar ·`, `Número:`, `Negocio:`, `Por qué llamar:`, `🔗 https://app.gohighlevel.com/`.
 
-Checked by: `lib/guardianOwner.js validateOwnerMessage()` and `validateHandoffCard()`, tested in `test/guardian-owner.test.js`. In step 0 the same checks ran inside `replay.js` (function `check`).
+Checked by: `lib/guardianOwner.js validateOwnerMessage()` and `validateHandoffCard()`, tested in `test/guardian-owner.test.js`. In step 0 the same checks ran inside `replay.js` (functions `check`, `calendarGate` and `finalize`).
 
 ### 4b. Numeric thresholds (machine-checkable), pilot segment, CR time
 
 | Metric | Green | Yellow | Red | Window | Warmup |
 |---|---|---|---|---|---|
-| Median minutes from the lead's message to Max's reply, inside the pass hours | ≤ 10 | 11 to 20 | above 20 | 1 day | n ≥ 7 chats |
+| Median minutes from the lead's message to Max's reply, at any hour | ≤ 10 | 11 to 20 | above 20 | 1 day | n ≥ 7 chats |
 | Chats that reach an exit (A, B, C or stop) within 48 hours of the first message | ≥ 60% | 40 to 59% | below 40% | 7 days | n ≥ 7 |
 | Calls booked per 100 pilot leads | ≥ 15 | 11.6 to 14.9 (the baseline of 2026-10-14 is 11.6) | below 11.6 | 30 days | n ≥ 30 leads |
 | Booked calls that are held | ≥ 65% | 55 to 64% | below 55% | 30 days | n ≥ 7 calls |
 | Handoff cards with Sebastián's reaction within 60 minutes | ≥ 80% | 60 to 79% | below 60% | 7 days | n ≥ 7 |
 | Messages blocked by 4a or the second read | ≤ 10% | 11 to 20% | above 20% | 7 days | n ≥ 30 messages |
 | Rubric score (4c) | ≥ 80 | 70 to 79 | below 70 | weekly | n ≥ 20 chats |
-| Messages sent in `off` or `shadow`, to a lead outside the segment, after a human took over, or with a 4a fault | 0 | n/a | any | always | none |
+| Messages sent in `off` or `shadow`, to a lead outside the segment, after a human took over, with a 4a fault, or carrying the calendar link without the prospect's yes | 0 | n/a | any | always | none |
 | Divergence: a pilot chat where the lead has waited over 2 pass hours and there is no sent message, no handoff card and no stop | 0 | 1 | 2 or more | 1 day | none |
 | Divergence: an exit A chat with the link sent, no appointment and no follow-up row after 24 hours | 0 | 1 | 2 or more | 1 day | none |
 
@@ -115,7 +127,7 @@ Red posts to #ng-pm-agent with `<@Ron>`; the zero-tolerance row posts at once an
 
 ### 4c. Rubric (LLM-judged, whole conversations)
 
-Every Friday, 20 pilot chats of the week are scored against `tasks/specs/guardian-owner-rubric-v1.json` [to write with the shadow week]: read the lead right (answers the last thing said, never asks what was answered, audio included) 30, qualification (the ladder is complete before the call is proposed) 25, the right exit for the confidence 20, voice 15, brevity 10. Scale yes 1.0 / partial 0.5 / no 0.0, weights sum 100, emits `overall_score` 0 to 100, every judgment quotes the line. Pass: `overall_score ≥ 80`. The score feeds the 4b row.
+Every Friday, 20 pilot chats of the week are scored against `tasks/specs/guardian-owner-rubric-v1.json` [to write with the shadow week]: read the lead right (answers the last thing said, never asks what was answered, audio included) 30, the conversation moves (knows what they sell and to whom before the call is proposed, no question asked twice) 25, the right exit and the yes before the link 20, voice 15, brevity 10. Scale yes 1.0 / partial 0.5 / no 0.0, weights sum 100, emits `overall_score` 0 to 100, every judgment quotes the line. Pass: `overall_score ≥ 80`. The score feeds the 4b row.
 
 ### 4d. Human gate
 
@@ -123,7 +135,7 @@ Every Friday, 20 pilot chats of the week are scored against `tasks/specs/guardia
 - First live week: Ron gets every chat Max carried the day before, each morning, with the GHL link.
 - Exit B always ends in a person: Sebastián's reaction on the card, or Ron after 4 open hours.
 - Default when nobody answers a card: **do nothing more to the lead** beyond what Max already told them.
-- Never auto, in any mode: a price other than the approved range, a discount, a promise of results, a message to a contact tagged `personal` or `guardian-off`, a message to a client, a message outside Meta's window, a message after a person took the chat, a booking on a calendar Ron has not named, anything to a card in Call Booked or later.
+- Never auto, in any mode: the calendar link before the prospect's yes, a price other than the approved range, a discount, a promise of results, a message to a contact tagged `personal` or `guardian-off`, a message to a client, a message outside Meta's window, a message after a person took the chat, a booking on a calendar Ron has not named, anything to a card in Call Booked or later.
 
 ## 5. On failure (fail closed)
 
@@ -137,8 +149,8 @@ Every Friday, 20 pilot chats of the week are scored against `tasks/specs/guardia
 
 ## 6. Proof it works
 
-- [x] Step 0 replay on real chats, 2026-12-18 (section 10): 462 lead turns, two passes. Nothing was sent to anyone.
-- [ ] Ron's blind read of 20 replies (file on Ron's Mac, not in this repo: it holds real chats).
+- [x] Step 0 replay on real chats, 2026-12-18 (section 10): 462 lead turns, three passes, the third with Ron's rulings of that day. Nothing was sent to anyone.
+- [ ] Ron's blind read of 20 replies, rebuilt on the third pass (file on Ron's Mac, not in this repo: it holds real chats).
 - [ ] One test booking by API on Ron's own test contact, to see whether it fires the same reminder workflows as a widget booking. It writes to the production calendar, so it waits for Ron's go.
 - [ ] `test/guardian-owner.test.js`: every row of 3.1, every rule of 4a going red on a planted fault, human takeover, the two divergence checks.
 - [ ] Golden replay test (skips cleanly without an API key), fixtures with made-up names: the repo is public.
@@ -152,19 +164,50 @@ Every Friday, 20 pilot chats of the week are scored against `tasks/specs/guardia
 
 ## 8. Data
 
-Migration `029_guardian_conversations.sql` (applied with Ron's go, before the merge that uses it): `guardian_conversations(id uuid, contact_id text, conversation_id text unique, opportunity_id text, campaign text, mode text, state text check in (qualifying, proposed, calendar_sent, booked, handoff_sent, handed_off, no_fit, stopped, human_took_over, waiting), ficha jsonb, confidence int, exit text, exit_at timestamptz, next_action_at timestamptz, followups_sent int, max_messages int, handoff_slack_ts text, handoff_acked_at timestamptz, last_lead_message_at timestamptz, last_max_message_at timestamptz, created_at, updated_at)`. RLS on, explicit grants to the service role only (new tables no longer get automatic grants since 2026-10-30). Each message stays a `guardian_actions` row (kind `owner`), so the send claim, the caps and the watchdog work as they do today. The transcript of a voice note is the only lead text stored, in `agent_knowledge`, for 30 days.
+Migration `029_guardian_conversations.sql` (applied with Ron's go, before the merge that uses it): `guardian_conversations(id uuid, contact_id text, conversation_id text unique, opportunity_id text, campaign text, mode text, state text check in (qualifying, proposed, calendar_sent, booked, handoff_sent, handed_off, no_fit, stopped, human_took_over, waiting), ficha jsonb, confidence int, exit text, exit_at timestamptz, calendar_asked_at timestamptz, calendar_yes_message_id text (the prospect's message that released the link, kept as the record of the yes), next_action_at timestamptz, followups_sent int, max_messages int, handoff_slack_ts text, handoff_acked_at timestamptz, last_lead_message_at timestamptz, last_max_message_at timestamptz, created_at, updated_at)`. RLS on, explicit grants to the service role only (new tables no longer get automatic grants since 2026-10-30). Each message stays a `guardian_actions` row (kind `owner`), so the send claim, the caps and the watchdog work as they do today. The transcript of a voice note is the only lead text stored, in `agent_knowledge`, for 30 days.
 
 ## 9. Cost
 
-Measured in step 0 (section 10): 0.0076 dollars per lead turn, one call on `MODEL_AGENT` with the system prompt cached (about 3,800 tokens of rules and FAQ). The second read adds one light call per message. At 200 pilot leads a month and 8 lead turns each that is about 12 dollars a month. Logged as `call_site = guardian_owner_*` so the ICM cost report shows the pilot on its own line.
+Measured in the third pass of step 0 (section 10): 0.0086 dollars per lead turn, one call on `MODEL_AGENT` with the system prompt cached and the whole conversation in the message, plus one rewrite on the 40 of 462 turns that needed it. The second read adds one light call per message. At 200 pilot leads a month and 8 lead turns each that is about 14 dollars a month. Transcription is extra: about 0.006 dollars a minute at OpenAI's list price [confirm at build], and step 0 had 97 minutes of audio in 173 chats. Logged as `call_site = guardian_owner_*` so the ICM cost report shows the pilot on its own line.
 
 ## 10. Step 0: the replay (2026-12-18)
 
-What ran: Max's production model (`claude-sonnet-4-6`, thinking off) got each real chat up to a lead's last message and wrote his reply as owner of the chat. Nothing was sent to anyone. Every reply went through the checks of 4a. Two passes over the same turns: the first with the rules as first written, the second after reading the first.
+What ran: Max's production model (`claude-sonnet-4-6`, thinking off) got each real chat up to a lead's last message and wrote his reply as owner of the chat. Nothing was sent to anyone. Every reply went through the checks of 4a. Three passes over the same turns: the first with the rules as first written, the second after reading the first, the third with Ron's rulings of 2026-12-18 (section 12).
 
 **The chats:** 173 chats, 462 lead turns. 104 chats of the 2026-12-16 reply audit (207 turns, nearly all WhatsApp backlog leads, not the pilot segment), 55 Instagram chats of the last 45 days (148 turns, the closest thing to the segment), 12 chats that ended in a call (85 turns), Sebastián's 2 model chats (22 turns). 109 voice notes transcribed with Whisper on Ron's Mac: 97 minutes of audio, median 38 seconds, longest 9.9 minutes, none failed.
 
-**Second pass (the one the spec is written from):**
+**Third pass (the one the spec is now written from):** Kai's casual voice and paragraphs, the yes before the link, the loose fit gate, the 3,000 to 7,500 range, usted by default, the whole conversation in every call, and one automatic rewrite when a rule of 4a fails, as production would do.
+
+| Measure | Third pass | Second pass |
+|---|---|---|
+| Messages written / turns where Max stays silent | 421 / 41 | 411 / 51 |
+| Messages that can go out (pass every rule of 4a) | 416 of 421 (98.8%): 381 at the first try, 35 after the one rewrite; 5 would go to Sebastián | 348 of 411 (84.7%), no rewrite |
+| Price questions answered with the range | 16 of 16 | 16 of 16 |
+| Turns with a voice note that Max answered | 43 of 46 | 42 of 46 |
+| Turns no person ever answered | 54; Max would have written in 37 | 54; 32 |
+| No-fit closes | 1 (an employee, no business of his own) | 33 |
+| First drafts that closed someone with a business | 7, all caught by the code check and rewritten | not checked |
+| Furthest exit per chat | call proposed 95, phone for Sebastián 10, close 1, still qualifying 67 | 48 / 14 / 17 / 93 |
+| Instagram chats of the last 45 days (55) | call proposed 16, phone 4, close 1, still qualifying 34 | - |
+| The 26 chats where the lead really booked | calendar or phone exit in 25, none closed | 24, 3 closed |
+| Call proposals that carry the calendar question | 158 of 161 | - |
+| First drafts that carried the link with no yes in the thread | 6 of 462, all blocked by `calendarGate()` and rewritten as the question | - |
+| Links that went out on the real chats | 2, both because the prospect asked for the link himself | - |
+| Style | 236 messages in paragraphs; median 154 characters, longest 497 (the one length fault). The code lowered the opening capital in 247 messages and put 83 short messages back in one block: the model does not hold the style alone, the code does | median 145 |
+| Answers that did not come back in the format | 0 after one retry (2 retries) | 9 |
+
+Faults left in the 421 messages after the rewrite: a figure outside the approved range 2 (both quote a client result, 71,000 dollars), over 450 characters 1, banned word 1 ("closer", the prospect's own job title), asks for a number although the contact has one 1 (a second person's number).
+
+**The ask, the yes, the link (a test of its own, 48 calls).** The real chats almost never hold our calendar question, so the sequence was tested apart: on 24 real chats where Max had proposed the call, his own question was appended and then one reply from the prospect. With a yes ("sí, claro", "dale", "ok", "sí por favor", "me parece bien", "perfecto, páselo"): Max sent the link in 24 of 24, gate open in 24. With a reply that is not a yes ("ok te aviso", "déjeme revisarlo y le digo", "ahorita no puedo, más tarde le escribo", "cuánto dura la llamada?", "mejor llámeme usted", "lo voy a pensar", "y eso tiene algún costo?", "gracias"): Max sent the link in 0 of 24, gate closed in 24; he waited in 13, answered the prospect's question in 8 (asking the calendar question again in 2), and confirmed Sebastián's call in 3.
+
+**What the third pass got wrong on its first run, and what changed:**
+
+1. **The old floor leaked through the FAQ.** The prompt said price is not a filter, and Max still repeated the 1,500 dollar floor to 5 prospects and told 10 that this is meant for those who sell to companies, because the FAQ's "Calificación" section was still in what he read. That section is no longer passed to the owner prompt, and 4a forbids the sentence. Second run: 0.
+2. **The gate was first too strict, then too loose.** Looking for our question by its question mark missed real ones. Accepting any mention of a link matched the word inside a document URL, and 3 links went out on a false yes ("ok te aviso" after a follow-up that shared a document). The gate now needs our last message to ask or offer the calendar link, and a deferral is not a yes. In production the first key is state, not a pattern: `calendar_asked_at` is set by Max's own proposal.
+3. **Short messages were split in two.** 124 messages under 160 characters came out as two blocks. One or two short sentences now stay together.
+4. **A company name at the start of a message lost its capital** (the lowercase opening is applied in code). The build keeps the capital on a first word that is a name in the thread.
+
+**Second pass:**
 
 | Measure | Result |
 |---|---|
@@ -189,6 +232,10 @@ Faults in the 411 messages: over 300 characters 19, an exclamation mark in a mes
 
 **What step 0 cannot tell:**
 
+- The whole conversation up to each turn was in every call (the longest chat has 72 messages). What is never in a real thread is Max's own earlier messages, so he proposes the call again at each turn of the same chat (161 proposals in 95 chats).
+- The ask, the yes and the link were tested on appended replies, not on real answers to Max's question. How prospects really answer it is seen in shadow.
+- The loose fit gate sends more people to the call (95 chats against 48). Step 0 cannot say how many of those calls would be held or would buy; that is the 30-day read.
+
 - Each turn is judged against the real history, so Max's own earlier messages are never in the thread. A ladder question the team never asked comes back at every turn (the price, on 8 turns of one model chat). Whether a whole conversation carried by Max holds together can only be seen in shadow.
 - The second pass was tuned on the same chats it was re-run on. The changes are general rules, but the gain is not an out-of-sample number.
 - The checks are patterns. They do not see a wrong claim or a wrong tone. That is what the rubric of 4c and Ron's blind read are for.
@@ -199,27 +246,40 @@ Faults in the 411 messages: over 300 characters 19, an exclamation mark in a mes
 
 **Booking a time the lead offers:** when a lead offers a time ("lunes a las 5"), Sebastián asks for the email and sends the invitation himself; Max in step 1 can only send the calendar link and ask them to pick the time there. That gap is what build step 4 closes.
 
-**Blind read (pending):** 20 turns where both a real reply and a rule-passing reply from Max exist (4 from the model chats, 4 from chats that ended in a call, 6 Instagram, 6 audit), in random order, names kept, phones, emails and links masked. One file on Ron's Mac, outside git.
+**Blind read (pending, rebuilt on the third pass):** 20 turns where both a real reply and a rule-passing reply from Max exist (4 from the model chats, 4 from chats that ended in a call, 6 Instagram, 6 audit; 4 call proposals, 4 qualifying questions, 3 price answers among them), Max in column A in exactly half, names kept, phones, emails and links masked. Both replies are shown starting in lowercase and without opening marks, so the casual opening does not give Max away. One file on Ron's Mac, outside git.
 
-**Cost:** 6.85 dollars for the whole of step 0 (two passes of 462 calls plus trials). Second pass: 359,733 input tokens, 2,171,835 read from cache, 118,984 output; 0.0076 dollars per lead turn.
+**Cost:** 16.57 dollars for the whole of step 0: 6.85 for the first two passes, 9.72 for the third (two full runs of 462 turns at 4.60 and 3.99, the yes test at 0.83, trials and the gate recheck at 0.30). Final run: 407,538 input tokens, 2,589,552 read from cache, 132,730 output; 0.0086 dollars per lead turn with the rewrites.
 
 Scripts and data stay in the session scratchpad, not in this repo: they hold real chats.
 
 ## 11. Build order (each its own PR, none started)
 
-1. **Price range and voice notes for every guardian reply.** The range in `DEFAULT_FAQ`, `PLAYBOOK_RULES` and the drafter's fixed rules; `validateDraft()` accepts the approved line and nothing else with a figure; `decideAction()` stops escalating a price question when the FAQ covers it; `lib/voiceNotes.js`. Production steps outside the merge, each with Ron's go: the `GUARDIAN_FAQ` variable on Railway and its source `~/NG-content/guardian/faq.md`, and the transcription provider.
-2. **Owner mode in shadow:** steps 1 to 6 and 12, the table, to Ron's DM.
+1. **Price range (3,000 to 7,500 dollars) and voice notes for every guardian reply.** The range in `DEFAULT_FAQ`, `PLAYBOOK_RULES` and the drafter's fixed rules; `validateDraft()` accepts the approved line and nothing else with a figure; `decideAction()` stops escalating a price question when the FAQ covers it; `lib/voiceNotes.js`. Production steps outside the merge, each with Ron's go: the `GUARDIAN_FAQ` variable on Railway and its source `~/NG-content/guardian/faq.md` (the price line, and its "Calificación" section, which still carries the 1,500 dollar floor), and the OpenAI key for transcription.
+2. **Owner mode in shadow:** steps 1 to 6 and 12, the table, `calendarGate()` and `finalizeOwnerMessage()` with their tests, to Ron's DM.
 3. **Owner mode live for the segment:** steps 7, 8, 10, 11 and 13, the watchdog rows.
 4. **Direct booking** (step 9), after the API booking test.
 
-## 12. Open, for Ron
+## 12. Ron's rulings of 2026-12-18, and what is still open
 
-- [confirm] The top of the price range: 7,000 as said in the chat, or 7,500, since Growth Partner Launch is $7,497.
-- [confirm] Tú or usted in Instagram DMs. The voice rule says usted; section 10 shows how the team writes today.
-- [confirm] Which calendar Max sends and books on: the team calendar (`linkedin-flywheel-appointment`) or the one with Ron.
-- [confirm] Pass hours (proposed 07:00 to 22:00 CR).
-- [confirm] The transcription provider for production.
+Ruled by Ron after reading step 0 (plan of record, UPDATE 2026-12-18 later):
+
+1. Top of the price range: 7,500.
+2. Usted is the preferred form; Max keeps the form already used when he takes over a chat.
+3. The calendar is the team one, `https://api.leadconnectorhq.com/widget/bookings/linkedin-flywheel-appointment`.
+4. The prospect's yes comes before the calendar link, always.
+5. Loose fit gate while the calendar has room: volume first.
+6. The whole conversation is read before every message.
+7. Voice: Kai's casual style, long messages in paragraphs.
+8. A prospect who writes is answered at any hour; what Max starts stays in a day window.
+9. Voice notes: OpenAI, since GHL gives no transcript.
+10. Channels: Instagram and the sales WhatsApp number.
+
+Still open:
+
+- Claude's reading of ruling 4, for Ron to correct: a prospect who asks for the link himself has given the yes, and a yes inside a voice note counts because the transcript is stored.
+- Whether the casual voice also applies to the guardian's drafts outside the pilot (the cards Sebastián approves), or only to the chats Max owns. Built for the pilot only until Ron says.
 - Whether an ad-started Instagram chat carries a 7-day window (one human message was delivered through GHL 32 hours after the lead wrote). Until it is confirmed the limit stays 24 hours.
+- The test booking by API (section 6), with Ron's go.
 
 ## 13. Out of scope
 
