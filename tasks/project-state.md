@@ -1803,3 +1803,11 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - A new metric in `METRIC_REGISTRY` needs wording in `anomalyPulse.METRICS`; `test/anomaly-pulse-wiring.test.js` fails otherwise.
 - Not verified: a real 06:00 run. The first one is 2026-12-19; if yesterday's read fails, everything reads as new (louder, never silent).
 - Next (agreed with Ron, not built): a monthly block of the 3 to 5 episodes of the month in the first Friday recap, and ✅/❌ reactions on the pulse so Max learns what is useful.
+
+## 2026-12-18: the Friday recap shows anomaly episodes in plain words (#654)
+
+- Follow-up to #652. The recap's `ANOMALIES` section (raw sigma line per firing) is now `WHAT MOVED`: one line per episode (consecutive days, same metric, same direction) at its peak, things to watch first, in the pulse's wording. `anomalyPulse.recapLines`.
+- The first recap of each month (`crDay <= 7`, same rule as the ad block) adds `WHAT MOVED LAST MONTH`: top 5 episodes of last month and how long each lasted. `anomalyPulse.monthlyBlock`; rows read by key `anomaly:%:<YYYY-MM>-%`.
+- Only episodes that reached 2 sigma are shown. Rows stored before #652 were written at 1.5 sigma, so older months carry weak episodes that this filter drops. No new table, no migration.
+- Not verified: a real recap. The first one with this section is Friday 2026-12-18 17:00 CR; the first monthly block is Friday 2027-01-01.
+- Held on purpose: reactions on the daily pulse. Ron reacted to almost none of the Clarity Brief items in its first weeks, and a reaction on a message with several lines does not say which line. Revisit after two weeks of real pulses.
