@@ -30,5 +30,10 @@ check('2c the old per-metric DM is gone', !runner.includes('Anomaly detected'));
 check('2d the stored row keeps the math for the weekly recap', /baseline \$\{snap\.mean\.toFixed\(2\)\}/.test(runner) && runner.includes('upsertKnowledge('));
 check('2e a returned-to-normal reading is not stored as an alert', /status !== 'resolved'/.test(runner));
 
+const j = SRC.indexOf('async function runWeeklySalesMarketingRecap');
+const recap = SRC.slice(j, SRC.indexOf('\n}\n', j));
+check('3a the weekly recap shows episodes in plain words', recap.includes('anomalyPulse.recapLines(anomalyRows)') && !recap.includes('σ-detection'));
+check('3b the first recap of the month carries last month', /crDay <= 7[\s\S]*anomalyPulse\.monthlyBlock\(/.test(recap) && recap.includes('...movedMonth'));
+
 console.log(failures ? `\n${failures} failure(s).` : '\nAll anomaly pulse wiring checks passed.');
 process.exit(failures ? 1 : 0);
