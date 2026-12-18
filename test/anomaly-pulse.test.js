@@ -82,5 +82,31 @@ for (const [k, m] of Object.entries(P.METRICS)) {
 }
 check('8 all metric entries complete', true);
 
+// 9. Episodes for the weekly recap and the monthly block
+const row = (metric, date, arrow, value, mean, z) => ({ key: `anomaly:${metric}:${date}`, value: `Label ${arrow} ${value} (baseline ${mean} ± 1.00, ${z}σ on n=28)\nold narration sentence` });
+const rows = [
+  row('cpa_true_7d', '2026-11-15', '↑', 610, 361.97, '+1.60'),
+  row('cpa_true_7d', '2026-11-16', '↑', 742, 361.97, '+2.40'),
+  row('cpa_true_7d', '2026-11-17', '↑', 655, 361.97, '+1.80'),
+  row('cpa_true_7d', '2026-11-20', '↑', 700, 361.97, '+2.10'),          // gap: a second episode
+  row('revenue_won_7d', '2026-11-30', '↑', 16994, 2927.82, '+3.55'),
+  row('revenue_won_7d', '2026-12-01', '↑', 15000, 2927.82, '+3.05'),    // runs across the month end
+  row('show_rate_7d', '2026-11-08', '↓', 0.6667, 0.88, '-1.57'),        // never reached 2 sigma
+  { key: 'anomaly:broken', value: 'no arrow' },
+];
+const eps = P.episodesFromRows(rows);
+check('9a consecutive days are one episode, a gap starts another', eps.filter(e => e.metric === 'cpa_true_7d').map(e => e.days).join(',') === '3,1', eps);
+check('9b an episode keeps its peak reading', eps.find(e => e.metric === 'cpa_true_7d' && e.days === 3).value === 742);
+check('9c month boundary does not split an episode', eps.find(e => e.metric === 'revenue_won_7d').days === 2);
+const month = P.monthlyBlock(rows, { month: '2026-11' });
+console.log('\n' + month.join('\n') + '\n');
+check('9d weak episodes are left out', !month.join('\n').includes('showed up'));
+check('9e header counts watch and good', month[0].includes('3 episodes, 2 to watch, 1 good news'), month[0]);
+check('9f things to watch come first, longest first', /^• Watch · Ad cost: each closed deal cost \$742 .*Nov 15 to Nov 17 \(3 days\)$/.test(month[1]), month[1]);
+check('9g good news is labelled', month.some(l => l.startsWith('• Good · Sales: $16,994 won')));
+check('9h plain words only', !/σ|baseline/.test(month.join('\n')));
+check('9i no episodes: no block', P.monthlyBlock([], { month: '2026-11' }).length === 0 && P.recapLines([]).length === 0);
+check('9j the weekly lines cap at the limit', P.recapLines(rows, { limit: 2 }).length === 3 && P.recapLines(rows, { limit: 2 })[2] === '(+1 smaller ones)');
+
 console.log(failures ? `\n${failures} failure(s).` : '\nAll anomaly pulse checks passed.');
 process.exit(failures ? 1 : 0);

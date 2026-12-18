@@ -14890,6 +14890,21 @@ async function runWeeklySalesMarketingRecap(_correlationId, { preview = false } 
     const adMonth = crDay <= 7
       ? await safe(() => buildMonthlyAdBlock(adAttribution.prevMonth(adAttribution.crMonthOf(new Date())), { save: !preview }), 'ad-attribution-month')
       : null;
+    // Same first recap: last month's anomaly episodes (what moved, how long).
+    const movedMonth = crDay <= 7
+      ? await safe(async () => {
+          const month = adAttribution.prevMonth(adAttribution.crMonthOf(new Date()));
+          const { data, error } = await supabase
+            .from('agent_knowledge')
+            .select('key, value')
+            .eq('category', 'alert')
+            .eq('source', 'anomaly-detection')
+            .like('key', `anomaly:%:${month}-%`)
+            .limit(1000);
+          if (error) throw new Error(error.message);
+          return anomalyPulse.monthlyBlock(data || [], { month });
+        }, 'anomaly-month')
+      : null;
 
     const parts = [`📈 Weekly Sales & Marketing Recap — ${b.monLabel} to ${b.endLabel} (week through report time)`];
 
@@ -14970,24 +14985,17 @@ async function runWeeklySalesMarketingRecap(_correlationId, { preview = false } 
     }
     if (adMonth) parts.push('', ...adMonth);
 
-    // ── ANOMALIES (σ-detection only) ──────────────────────────────────────
-    parts.push('', '`ANOMALIES` (σ-detection, this week)');
-    if (anomalyRows && anomalyRows.length) {
-      // Latest per metric: key = anomaly:<metric>:<date>, rows arrive newest-first.
-      const seen = new Set();
-      let shown = 0;
-      for (const a of anomalyRows) {
-        const metric = a.key.split(':')[1] || a.key;
-        if (seen.has(metric)) continue;
-        seen.add(metric);
-        parts.push(`• ${firstSentence(a.value)}`);
-        if (++shown >= 5) break;
-      }
-      const hidden = seen.size < anomalyRows.length ? anomalyRows.length - shown : 0;
-      if (hidden > 0) parts.push(`(+${hidden} repeat firings of the same metrics)`);
+    // ── WHAT MOVED (anomaly episodes, plain words; lib/anomalyPulse.js) ───
+    // One line per episode (a metric out of its normal range for one or more
+    // days in a row), shown at its peak, things to watch first.
+    parts.push('', '`WHAT MOVED` (this week, out of the normal range)');
+    if (anomalyRows) {
+      const moved = anomalyPulse.recapLines(anomalyRows);
+      parts.push(...(moved.length ? moved : ['Nothing left the normal range this week.']));
     } else {
-      parts.push('No σ-anomalies this week.');
+      parts.push('Unavailable this run.');
     }
+    if (movedMonth && movedMonth.length) parts.push('', ...movedMonth);
     if (opsFlagRows && opsFlagRows.length) {
       parts.push(`${opsFlagRows.length} ops/client flags logged this week (already DMed as they fired).`);
     }
