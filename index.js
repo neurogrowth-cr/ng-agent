@@ -6822,7 +6822,11 @@ async function runProactiveDMs(_correlationId) {
 // ─── ANOMALY DETECTION (Phase 1 — intelligence layer) ────────────────────────
 // Scrapes business metrics daily, maintains rolling baselines, detects anomalies
 // at >= 1.5σ, persists alerts to agent_knowledge, and DMs domain-routed roles.
+// Since 2026-12-18 the DM is ONE plain daily pulse per person, and only what is
+// new: lib/anomalyPulse.js opens an episode at 2σ, keeps it open down to 1.5σ,
+// and says each one once.
 
+const anomalyPulse = require('./lib/anomalyPulse');
 const ANOMALY_THRESHOLD_SIGMA = 1.5;
 const ANOMALY_MIN_SAMPLE      = 7;
 const ANOMALY_WINDOW_DAYS     = 28;
@@ -8436,41 +8440,65 @@ async function runAnomalyDetection({ dryRun = false, threshold = ANOMALY_THRESHO
     catch (err) { console.error(`Anomaly baseline error for ${m.name}:`, err.message); }
   }
 
-  // 3. Detect anomalies and dispatch.
+  // 3. Detect, classify against yesterday, and record every open episode.
+  // Yesterday's stored rows say which episodes were already open, so each one
+  // is said once. If this read fails everything reads as new: a louder day,
+  // never a silent one.
+  const today     = new Date().toISOString().slice(0, 10);
+  const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const prevByMetric = {};
+  const { data: prevRows, error: prevErr } = await supabase
+    .from('agent_knowledge')
+    .select('key, value')
+    .in('key', METRIC_REGISTRY.map(m => `anomaly:${m.name}:${yesterday}`));
+  if (prevErr) console.error('Anomaly: could not read yesterday\'s episodes:', prevErr.message);
+  for (const r of prevRows || []) prevByMetric[r.key.split(':')[1]] = anomalyPulse.parsePrev(r.value);
+
+  const pulseItems = [];
   for (const m of METRIC_REGISTRY) {
     try {
       const snap = await detectAnomaly(m.name, threshold);
-      if (!snap || !snap.triggered) continue;
-      results.anomalies.push(snap);
+      if (!snap) continue;
+      const status = anomalyPulse.classify(snap, prevByMetric[m.name] || null, { stayBar: threshold });
+      if (!status) continue;
 
-      const narration = await narrateAnomaly(snap);
-      const direction = snap.z > 0 ? '↑' : '↓';
-      const today = new Date().toISOString().slice(0, 10);
-      const knowledgeKey = `anomaly:${snap.metric}:${today}`;
-      const structured = `${m.label} ${direction} ${snap.value} (baseline ${snap.mean.toFixed(2)} ± ${snap.stdDev.toFixed(2)}, ${snap.z >= 0 ? '+' : ''}${snap.z.toFixed(2)}σ on n=${snap.sampleSize})`;
-      const fullMessage = narration ? `${structured}\n${narration}` : structured;
-
-      // Persist to long-term memory so it surfaces in future searches
-      await upsertKnowledge('alert', knowledgeKey, fullMessage, 'anomaly-detection', null, 'shared');
-
-      // DM the routed roles
-      const recipients = _resolveAnomalyRecipients(snap.domain);
-      for (const id of recipients) {
-        try {
-          await slack.client.chat.postMessage({
-            channel: id,
-            text: `Anomaly detected — ${m.label}\n\n${fullMessage}`,
-          });
-        } catch (dmErr) {
-          console.error(`Anomaly DM failed for ${id}:`, dmErr.message);
-        }
+      if (status !== 'resolved') {
+        results.anomalies.push(snap);
+        const direction = snap.z > 0 ? '↑' : '↓';
+        const structured = `${m.label} ${direction} ${snap.value} (baseline ${snap.mean.toFixed(2)} ± ${snap.stdDev.toFixed(2)}, ${snap.z >= 0 ? '+' : ''}${snap.z.toFixed(2)}σ on n=${snap.sampleSize})`;
+        // The math stays in long-term memory (weekly recap, searches, and
+        // tomorrow's "was this already open" check). It never goes in the DM.
+        await upsertKnowledge('alert', `anomaly:${snap.metric}:${today}`, structured, 'anomaly-detection', null, 'shared');
       }
-      console.log(`Anomaly fired: ${snap.metric} z=${snap.z.toFixed(2)} → ${recipients.length} recipient(s)`);
+      pulseItems.push({ metric: m.name, label: m.label, domain: snap.domain, status, snap });
+      console.log(`Anomaly ${status}: ${snap.metric} z=${snap.z.toFixed(2)}`);
     } catch (err) {
       console.error(`Anomaly detection error for ${m.name}:`, err.message);
       results.errors.push({ metric: m.name, error: err.message });
     }
   }
+
+  // 4. One pulse per person, in their language, only when something is new.
+  const byRecipient = new Map();
+  for (const it of pulseItems) {
+    for (const id of _resolveAnomalyRecipients(it.domain)) {
+      if (!byRecipient.has(id)) byRecipient.set(id, []);
+      byRecipient.get(id).push(it);
+    }
+  }
+  let pulsesSent = 0;
+  for (const [id, items] of byRecipient) {
+    const text = anomalyPulse.buildPulse(items, { lang: id === RON_SLACK_ID ? 'en' : 'es' });
+    if (!text) continue;
+    try {
+      await slack.client.chat.postMessage({ channel: id, text });
+      pulsesSent++;
+    } catch (dmErr) {
+      console.error(`Anomaly pulse DM failed for ${id}:`, dmErr.message);
+    }
+  }
+  results.pulsesSent = pulsesSent;
+  console.log(`Anomaly pulse: ${pulseItems.length} item(s), ${pulsesSent} message(s) sent`);
 
   console.log(`Anomaly detection complete — scraped ${results.scraped.length}, skipped ${results.skipped.length}, anomalies ${results.anomalies.length}, errors ${results.errors.length}`);
   return results;
