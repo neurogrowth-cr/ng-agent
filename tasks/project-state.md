@@ -1766,3 +1766,11 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - Blind-run alert to the agent channel: zero sales calls in the 45-day lookback, or a Fathom side that could not be listed.
 - Backlog at merge: 27 sales calls since 2026-11-20 (Ron 14, Jose 10, 3 Jose calls REVI left unclassified stay out). Cap is 20 per run, so two runs. Oldest expires from the lookback 2027-01-04.
 - Not verified live: that the team key lists Ron's recordings by `recorded_by[]`. First proof is the run of Monday 2026-12-21 02:00 CR.
+
+## 2026-12-17: every call without an outcome gets its card every day, no cap (#647)
+
+- Ron's rule (2026-12-17): a call without an outcome comes up every morning until it is marked, whatever its age, and all of them.
+- `isOutcomeReminderDueTonight` no longer thins calls over 14 days old to Mondays; `outcomeList.LIST_CAP` is `Infinity` (was 15). The 90-day window stays.
+- The run-once drain (`OUTCOME_CARDS_RUN_ONCE`) now differs from the daily run only by closer scope and skipping Ron's other-closer lines. Last token used: `ron-2026-12-17` (Ron's 10 calls, done).
+- Open: GHL stage "Lost" with opportunity status still "open" sends no outcome webhook (workflow "Outcome: Generic Lost" last fired 2026-12-04). Fix belongs in GHL.
+- Not verified live: first uncapped list is the 09:00 CR run of 2026-12-18.
