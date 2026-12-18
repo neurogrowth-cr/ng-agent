@@ -1783,3 +1783,12 @@ fields behaves as before. tw12 to tw17 in `test/kai-health-watch.test.js`.
 - No database change.
 - Verified before merge: the function from `index.js`, run on live portal rows, matches the page for 2026-08 (Jose +1 no call), 2026-09 (Ron +1 no call) and 2026-12 (Ron +2 no call, unattributed 0).
 - Not verified live: a real Slack answer from Max after the Railway deploy.
+
+## 2026-12-18: guardian conversation owner pilot, spec and step 0 (no code)
+
+- Decision: strategy plan-of-record UPDATE 2026-12-18 (strategy #255). Max carries the whole pre-qualification chat for new Instagram DM ad leads (campaign "Final Boss Campaign - IG DM") and Sebastián moves to triage calls. Two exits by confidence: the calendar after a yes, with follow-up until booked, or the phone number only and Sebastián calls. Price by chat is a range, 3,000 to 7,000 dollars by level of accompaniment, for every guardian reply (Ron: "this is always the right way").
+- Spec: `tasks/specs/guardian-conversation-owner.md`. Switch `GUARDIAN_OWNER=off|shadow|live`, default off. Nothing is built or switched on: no code, no env var, no migration.
+- Step 0 ran (section 10 of the spec): Max's production model replayed over 462 real lead turns of 173 chats, two passes, nothing sent. Second pass: 348 of 411 messages pass every rule, 16 of 16 price questions answered with the range, 42 of 46 voice-note turns answered, the calendar or the phone exit reached on 24 of the 26 leads who really booked. The first pass closed 8 of those 26 as no fit; the rule that came out of it is that a borderline lead goes to Sebastián by phone and a yes to the call ends the qualifying.
+- Production still says no price by chat: `PLAYBOOK_RULES`, the drafter's fixed rules, `PRICE_RE` in `validateDraft()` and the Railway `GUARDIAN_FAQ`. Build step 1 of the spec changes them; until then Max escalates price questions as before.
+- Open for Ron: the blind read of 20 replies (a file on his Mac), the top of the price range (7,000 or 7,500), tú or usted in Instagram DMs, which calendar Max sends, the pass hours, the transcription provider for voice notes, and his go for one test booking by API (it writes to the production calendar).
+- Not verified: anything live. Step 0 judges single turns against the real history; a whole conversation carried by Max is only seen in shadow.
