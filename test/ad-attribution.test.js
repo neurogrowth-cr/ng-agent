@@ -119,6 +119,20 @@ check('gather: per-ad counts, people not rows', async () => {
   assert.strictEqual(A.adName, 'House ad (Meta)', 'Meta name wins');
   assert.strictEqual(A.cpl, 400); assert.strictEqual(A.costPerBooked, 400); assert.strictEqual(A.cac, 400);
 });
+check('gather: an ad set by hand fills the gap, never overrides GHL', async () => {
+  const out = await lib.gatherAdAttribution({ ...deps, manualAds: new Map([['cO', 'B1'], ['cA', 'B1']]) }, OCT);
+  const A = out.rows.find((r) => r.adKey === 'A1');
+  const B = out.rows.find((r) => r.adKey === 'B1');
+  const org = out.rows.find((r) => r.adKey === lib.ORGANIC);
+  assert.strictEqual(A.wins, 1, 'cA keeps the ad GHL stored');
+  assert.strictEqual(B.wins, 2, 'cO moves from organic to the hand-set ad');
+  assert.strictEqual(org ? org.wins : 0, 0, 'no organic win left');
+  const olga = out.wins.find((w) => w.name === 'Olga O');
+  assert.strictEqual(olga.ad.manual, true);
+  assert.ok(lib.formatWins([olga])[0].includes('[ad set by hand]'));
+  const ana = out.wins.find((w) => w.name === 'Ana A');
+  assert.ok(!lib.formatWins([ana])[0].includes('set by hand'));
+});
 check('gather: webinar registrant is not a lead', async () => {
   const out = await lib.gatherAdAttribution(deps, OCT);
   assert.strictEqual(out.totals.leads, 2);
