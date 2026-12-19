@@ -1841,3 +1841,11 @@ Docs only. Ron confirmed one reading the spec had left open ([tasks/specs/guardi
 - #660: the first shadow run (12-18 15:30 CR: 1,506 conversations, 159 candidates, 15 would get `horarios`, 0 failed) left 15 of 48 leads unread because Haiku reasoned first and hit `max_tokens: 60`. Prompt now asks for the JSON only, 300 tokens, the parser takes the last JSON object. Probe on 30 real candidates: 0 unread (was 10).
 - Verified live 12-18 15:37 CR on one due lead, done by hand the same way Max does it (fields, tag): the workflow sent `seguimiento_horarios` with the first name and both times filled, status delivered, and removed the tag. Its record was advanced to step 1 so Monday does not repeat it.
 - Note: the team calendar (LinkedIn Flywheel - Appointment) has free slots on Saturday and Sunday, so Friday-afternoon offers can name weekend times. The guardian offers the same times; the calendar's availability is the source of truth.
+
+## 2026-12-18: a sale GHL left without an ad can be credited by hand (#662)
+
+- Why: GHL loses the ad on about half of the Instagram DM leads (4 of 8 in a November sample), so those sales counted as organic in the ad report.
+- `loadManualAds` reads `agent_knowledge` rows keyed `ad-manual:<GHL contact id>`, value `<Meta ad id>|<note>`; `gatherAdAttribution` credits that ad only when GHL stored none (`deps.manualAds`). Shown as `[ad set by hand]` in the closes list.
+- Rows are written by hand on Ron's word, per sale. No tool for the team yet.
+- Not restated: `ad_attribution_monthly` rows of past months.
+- Of 17 won rows since 2026-10-01, 5 contacts have no ad anywhere in GHL and 2 have no GHL contact (cannot be credited).
