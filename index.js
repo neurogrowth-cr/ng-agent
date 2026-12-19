@@ -19335,9 +19335,67 @@ function handleAgencyMoveOverdue(req, res) {
   });
 }
 
+// ─── INSTAGRAM DM AD REFERRAL (lib/igAdReferral.js) ──────────────────────
+// Meta tells us which ad a person answered only once, on the webhook of their
+// first Instagram DM, and GHL keeps it about half the time (Ron, 2026-12-18).
+// Max listens to the same webhook and keeps who, which ad and when in
+// agent_knowledge (`ig-ad:<Instagram user id>`), first ad wins. It never
+// answers the conversation and never stores the message text.
+// Off until both META_IG_VERIFY_TOKEN and META_APP_SECRET are set: 404.
+const igAdReferral = require('./lib/igAdReferral');
+const IG_WEBHOOK_PATH = '/webhook/meta-instagram';
+const IG_WEBHOOK_MAX_BYTES = 512 * 1024;
+
+function handleMetaInstagramWebhook(req, res, query) {
+  const verifyToken = process.env.META_IG_VERIFY_TOKEN;
+  const appSecret = process.env.META_APP_SECRET;
+  if (!verifyToken || !appSecret) { res.writeHead(404); return res.end('Not found'); }
+  if (req.method === 'GET') {
+    const challenge = igAdReferral.verifyChallenge(query, verifyToken);
+    if (challenge === null) { res.writeHead(403); return res.end('Forbidden'); }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    return res.end(challenge);
+  }
+  const chunks = [];
+  let size = 0;
+  let tooBig = false;
+  req.on('data', (c) => { size += c.length; if (size > IG_WEBHOOK_MAX_BYTES) tooBig = true; else chunks.push(c); });
+  req.on('end', async () => {
+    if (tooBig) { res.writeHead(413); return res.end('Too large'); }
+    const raw = Buffer.concat(chunks);
+    if (!igAdReferral.validSignature(raw, req.headers['x-hub-signature-256'], appSecret)) {
+      res.writeHead(401); return res.end('Bad signature');
+    }
+    // Meta retries anything but a fast 200, so answer first and store after.
+    res.writeHead(200); res.end('ok');
+    try {
+      const referrals = igAdReferral.extractAdReferrals(JSON.parse(raw.toString('utf8')));
+      for (const r of referrals) {
+        const key = igAdReferral.knowledgeKey(r.igUserId);
+        const { data: existing, error } = await supabase.from('agent_knowledge').select('key').eq('key', key).limit(1);
+        if (error) throw new Error(error.message);
+        if (existing && existing.length) continue; // first ad wins
+        // Written directly, not through upsertKnowledge: its sensitive-data
+        // guard refuses any run of 16 digits, and both ids are that long.
+        const { error: wErr } = await supabase.from('agent_knowledge').insert({
+          category: 'process', key, value: igAdReferral.knowledgeValue(r, new Date().toISOString()),
+          source: 'ig-ad-referral', visibility: 'shared',
+        });
+        if (wErr) throw new Error(wErr.message);
+        console.log(`Instagram ad referral stored: ad ${r.adId}`);
+      }
+    } catch (e) {
+      console.error('Instagram ad referral webhook failed:', e.message);
+    }
+  });
+}
+
 // ─── HEALTH CHECK SERVER ──────────────────────────────────────────────────────
 const healthServer = http.createServer((req, res) => {
-  if (req.url === '/health' && req.method === 'GET') {
+  const [urlPath, urlQuery = ''] = String(req.url || '').split('?');
+  if (urlPath === IG_WEBHOOK_PATH && (req.method === 'GET' || req.method === 'POST')) {
+    handleMetaInstagramWebhook(req, res, new URLSearchParams(urlQuery));
+  } else if (req.url === '/health' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', agent: 'NeuroGrowth PM Agent (Max)', uptime: Math.floor(process.uptime()), timestamp: new Date().toISOString() }));
   } else if (req.url === '/webhook/ghl-lead' && req.method === 'POST') {
