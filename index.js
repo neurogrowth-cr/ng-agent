@@ -25103,10 +25103,13 @@ async function guardianRun(now, mode, stats, correlationId) {
         await guardianStop({ convo: c, action, cls, leadQuote, contactLink, mode, actionId }, correlationId);
         return;
       }
+      // When Max will send a reply draft himself (null: never). The card and its
+      // thread both say so, so Sebastián knows before it happens (❌ stops it).
+      const autoAfterMs = action.kind === 'reply' && GUARDIAN_AUTO_REPLIES && mode === 'draft' ? guardian.autoReplyWaitMs(row, GUARDIAN_AUTO_REPLY_OPTS) : null;
       const cardText = guardian.formatCard({
         kind: action.kind, step: action.step, contactName: row.contact_name, channel: row.channel, intent: row.intent,
         leadQuote, leadAt: analysis ? analysis.newestAt : thread.lastInboundAt, stageName, draft: d.draft, problems: d.problems, doubt: d.doubt || null,
-        closesAt: action.closesAt || null, ficha: cls && cls.ficha, contactLink, bookingUrl: IG_GUIDE_BOOKING_URL,
+        closesAt: action.closesAt || null, ficha: cls && cls.ficha, contactLink, bookingUrl: IG_GUIDE_BOOKING_URL, autoAfterMs,
       }, { now });
       const contract = guardian.validateCard(cardText);
       if (!contract.ok) throw new Error(`card contract: ${contract.problems.join('; ')}`);
@@ -25118,9 +25121,6 @@ async function guardianRun(now, mode, stats, correlationId) {
       // a reply in the thread by Sebastián or Ron is sent instead (pickSendText
       // ignores Max's own message).
       if (action.kind === 'reply') {
-        // The thread says when Max will send the draft himself, so Sebastián
-        // knows before it happens (❌ stops it).
-        const autoAfterMs = GUARDIAN_AUTO_REPLIES && mode === 'draft' ? guardian.autoReplyWaitMs(row, GUARDIAN_AUTO_REPLY_OPTS) : null;
         await guardianThreadReply(posted.channel, posted.ts, guardian.replyDraftThread({ draft: d.draft, problems: d.problems, doubt: d.doubt || null }, { autoAfterMs }))
           .catch((e) => console.warn(`[guardian] draft thread failed ${actionId}: ${e.message}`));
       }

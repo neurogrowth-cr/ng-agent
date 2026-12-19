@@ -177,6 +177,16 @@ check('reply card carries no draft', replyCard.includes('Con gusto. Para orienta
 check('reply card expiry is the Meta window in CR time', RL[4], 'Vence: 09:30 CR (ventana de Meta cierra 09:30)');
 check('reply card controls', RL[5], '✅ envía la sugerencia del hilo · ❌ descartar · Max le recuerda a los 15 min y a la hora');
 check('reply card link', RL[6], `🔗 ${LINK}`);
+{
+  // A card Max will send himself says so, and how to stop it (2026-12-19).
+  const autoCard = pg.formatCard({
+    kind: 'reply', step: 'reply', contactName: 'Mariana Solís', channel: 'whatsapp', intent: 'interested',
+    leadQuote: 'Vendo consultoría a empresas, me interesa', leadAt: NOW - 30 * MIN, stageName: 'Initial Contact',
+    draft: 'Con gusto. Qué vende?', problems: [], closesAt: NOW - 30 * MIN + 24 * H, contactLink: LINK, autoAfterMs: 15 * MIN,
+  }, { now: NOW });
+  check('reply card Max will send says when and how to stop it', autoCard.split('\n')[5], '✅ envía la sugerencia del hilo · ❌ para que no salga · si nadie contesta, Max la envía a los 15 min');
+  check('that card passes validateCard', pg.validateCard(autoCard), { ok: true, problems: [] });
+}
 check('thread carries the draft', pg.replyDraftThread({ draft: 'Con gusto. Qué vende?', problems: [] }).endsWith('\nCon gusto. Qué vende?'), true);
 check('reply card passes validateCard', pg.validateCard(replyCard), { ok: true, problems: [] });
 
