@@ -14681,9 +14681,27 @@ function adAttributionDeps() {
   };
 }
 
+// Ads set by hand for people GHL left without one: agent_knowledge rows keyed
+// `ad-manual:<GHL contact id>`, value `<Meta ad id>|<note>`. A read failure
+// costs the hand credits only, never the report.
+async function loadManualAds() {
+  const map = new Map();
+  try {
+    const { data, error } = await supabase.from('agent_knowledge').select('key, value').like('key', 'ad-manual:%');
+    if (error) throw new Error(error.message);
+    for (const r of data || []) {
+      const cid = String(r.key).slice('ad-manual:'.length).trim();
+      const adId = String(r.value || '').split('|')[0].trim();
+      if (cid && /^\d+$/.test(adId)) map.set(cid, adId);
+    }
+  } catch (e) { console.error('Manual ad credits not loaded:', e.message); }
+  return map;
+}
+
 async function getAdAttribution(win) {
   const deps = adAttributionDeps();
   deps.excludeIds = await getNonFlywheelCallIds();
+  deps.manualAds = await loadManualAds();
   return adAttribution.gatherAdAttribution(deps, win);
 }
 
