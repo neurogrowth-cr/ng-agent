@@ -24882,19 +24882,22 @@ const GUARDIAN_AUTO_STRIKES = String(process.env.GUARDIAN_AUTO_STRIKES || 'on').
 // Actor id kept as 'auto_2h' after the wait went to 1 h (2026-11-20): it is
 // stored in approved_by and counts the daily cap, so renaming it splits history.
 const GUARDIAN_AUTO_ACTOR = 'auto_2h';
-// Simple replies (asked for info, unclear) Max sends himself: a first reply
-// after 15 min. Off unless GUARDIAN_AUTO_REPLIES=on (on in prod since 2026-11-19).
-// Actor id stays 'auto_15m' for both waits: it counts the daily cap and history.
+// Reply drafts Max sends himself after 15 min with no answer. Off unless
+// GUARDIAN_AUTO_REPLIES=on (on in prod since 2026-11-19).
+// Actor id stays 'auto_15m': it counts the daily cap and history.
 const GUARDIAN_AUTO_REPLIES = String(process.env.GUARDIAN_AUTO_REPLIES || 'off').toLowerCase() === 'on';
-// Ron, 2026-11-24: also in chats Sebastián already carries, after 1 h with no
-// answer. Kill switch for that part only: GUARDIAN_AUTO_REPLIES_RUNNING=off.
+// Ron, 2026-11-24: also in chats Sebastián already carries (15 min since
+// 2026-12-19, 1 h before). Kill switch for that part only: GUARDIAN_AUTO_REPLIES_RUNNING=off.
 const GUARDIAN_AUTO_REPLIES_RUNNING = String(process.env.GUARDIAN_AUTO_REPLIES_RUNNING || 'on').toLowerCase() !== 'off';
-const GUARDIAN_AUTO_REPLY_OPTS = { running: GUARDIAN_AUTO_REPLIES_RUNNING };
+// Ron, 2026-12-19: every reply draft, not only "asked for info" and "unclear".
+// GUARDIAN_AUTO_REPLIES_ALL=off goes back to those two.
+const GUARDIAN_AUTO_REPLIES_ALL = String(process.env.GUARDIAN_AUTO_REPLIES_ALL || 'on').toLowerCase() !== 'off';
+const GUARDIAN_AUTO_REPLY_OPTS = { running: GUARDIAN_AUTO_REPLIES_RUNNING, allIntents: GUARDIAN_AUTO_REPLIES_ALL };
 const GUARDIAN_AUTO_REPLY_ACTOR = 'auto_15m';
 const GUARDIAN_AUTO_ACTORS = new Set([GUARDIAN_AUTO_ACTOR, GUARDIAN_AUTO_REPLY_ACTOR]);
 async function guardianCloseOpenCards(now, stats) {
   const { data: open, error } = await supabase.from('guardian_actions')
-    .select('id, kind, status, mode, intent, conversation_id, contact_name, draft, problems, last_error, created_at, window_closes_at, slack_channel_id, slack_message_ts')
+    .select('id, kind, status, mode, intent, channel, conversation_id, contact_name, draft, problems, last_error, created_at, window_closes_at, slack_channel_id, slack_message_ts')
     .in('status', ['drafted', 'signal']).order('created_at', { ascending: true }).limit(500);
   if (error) throw new Error(`guardian_actions open read: ${error.message}`);
   stats.closed = { handled: 0, expired: 0, skipped: 0 };
@@ -24925,8 +24928,8 @@ async function guardianCloseOpenCards(now, stats) {
     const d = guardian.closeDecision(r, now, answeredAt);
     if (!d) {
       if (answeredAt || !r.slack_channel_id || !r.slack_message_ts) continue;
-      // Simple reply nobody answered: 15 min for a first reply (Ron, 2026-11-18),
-      // 1 h in a running chat (Ron, 2026-11-24). Same ✅ path: claim, Meta
+      // Reply draft nobody answered in 15 min, first reply or running chat
+      // (Ron, 2026-12-19: every reply draft). Same ✅ path: claim, Meta
       // window, live-thread check.
       if (GUARDIAN_AUTO_REPLIES && guardian.autoReplyDue(r, now, GUARDIAN_AUTO_REPLY_OPTS) && stats.autoReplies < guardian.CONFIG.autoStrikesPerRun) {
         if (autoRepliesToday === null) {
@@ -25115,7 +25118,10 @@ async function guardianRun(now, mode, stats, correlationId) {
       // a reply in the thread by Sebastián or Ron is sent instead (pickSendText
       // ignores Max's own message).
       if (action.kind === 'reply') {
-        await guardianThreadReply(posted.channel, posted.ts, guardian.replyDraftThread({ draft: d.draft, problems: d.problems, doubt: d.doubt || null }))
+        // The thread says when Max will send the draft himself, so Sebastián
+        // knows before it happens (❌ stops it).
+        const autoAfterMs = GUARDIAN_AUTO_REPLIES && mode === 'draft' ? guardian.autoReplyWaitMs(row, GUARDIAN_AUTO_REPLY_OPTS) : null;
+        await guardianThreadReply(posted.channel, posted.ts, guardian.replyDraftThread({ draft: d.draft, problems: d.problems, doubt: d.doubt || null }, { autoAfterMs }))
           .catch((e) => console.warn(`[guardian] draft thread failed ${actionId}: ${e.message}`));
       }
       if (guardian.countsTowardDayCap(action.step)) cardsToday++;
