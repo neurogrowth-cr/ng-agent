@@ -254,7 +254,7 @@ Scripts and data stay in the session scratchpad, not in this repo: they hold rea
 
 ## 11. Build order (each its own PR, none started)
 
-1. **Price range (3,000 to 7,500 dollars) and voice notes for every guardian reply.** The range in `DEFAULT_FAQ`, `PLAYBOOK_RULES` and the drafter's fixed rules; `validateDraft()` accepts the approved line and nothing else with a figure; `decideAction()` stops escalating a price question when the FAQ covers it; `lib/voiceNotes.js`. Production steps outside the merge, each with Ron's go: the `GUARDIAN_FAQ` variable on Railway and its source `~/NG-content/guardian/faq.md` (the price line, and its "Calificación" section, which still carries the 1,500 dollar floor), and the OpenAI key for transcription.
+1. **Price range (3,000 to 7,500 dollars) and voice notes for every guardian reply.** The range in `DEFAULT_FAQ`, `PLAYBOOK_RULES` and the drafter's fixed rules; `validateDraft()` accepts the approved line and nothing else with a figure; `decideAction()` stops escalating a price question when the FAQ covers it; `lib/voiceNotes.js`. Production steps outside the merge, each with Ron's go: the `GUARDIAN_FAQ` variable on Railway and its source `~/NG-content/guardian/faq.md` (the price line, and its "Calificación" section, which still carries the 1,500 dollar floor). Transcription needs no new key (checked 2026-12-19): Max already transcribes Slack audio with OpenAI Whisper (`transcribeAudio()`), and `OPENAI_API_KEY` is read at boot, so `lib/voiceNotes.js` downloads the attachment and calls that function.
 2. **Owner mode in shadow:** steps 1 to 6 and 12, the table, `calendarGate()` and `finalizeOwnerMessage()` with their tests, to Ron's DM.
 3. **Owner mode live for the segment:** steps 7, 8, 10, 11 and 13, the watchdog rows.
 4. **Direct booking** (step 9), after the API booking test.
@@ -271,7 +271,7 @@ Ruled by Ron after reading step 0 (plan of record, UPDATE 2026-12-18 later):
 6. The whole conversation is read before every message.
 7. Voice: Kai's casual style, long messages in paragraphs.
 8. A prospect who writes is answered at any hour; what Max starts stays in a day window.
-9. Voice notes: OpenAI, since GHL gives no transcript.
+9. Voice notes: OpenAI, since GHL gives no transcript. Checked again on 2026-12-19 on real WhatsApp and Instagram voice notes, after Ron asked whether "the transcript option" could be used: the message carries an empty body and one audio attachment, and GHL's transcription endpoint is for call recordings only (`CONVERSATIONS_MSG_RECORDING_NOT_FOUND`). The transcript the team sees on a phone is made by the app on that phone and never reaches GHL.
 10. Channels: Instagram and the sales WhatsApp number.
 
 Still open:

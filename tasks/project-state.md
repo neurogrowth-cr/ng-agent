@@ -1858,3 +1858,19 @@ Docs only. Ron confirmed one reading the spec had left open ([tasks/specs/guardi
 - Off (404) until `META_IG_VERIFY_TOKEN` and `META_APP_SECRET` exist on ng-pm-MAX. Not set yet.
 - Waiting on Ron in Meta: the app needs `instagram_manage_messages` and `pages_manage_metadata`, the webhook pointed at Max, and the Page subscribed to `messages`.
 - Not built: joining `ig-ad:` rows to the GHL contact and using them in the ad report. Wait for the first real events to confirm which id GHL keeps.
+
+## 2026-12-19: every guardian reply draft goes out on its own after 15 min (#666)
+
+Ron's decision the same day, after reading 30 days of numbers ("Max has even better numbers, lets roll"; "si construyelo"). Plan of record: UPDATE 2026-12-19 (neurogrowth-cr/roi-rm-okr-reporting#262, merged before the code).
+
+- **Rule.** `autoReplyWaitMs()` no longer filters by intent: every reply card (`kind = reply`) goes out after 15 min with no answer, in a first reply and in a running chat (`CONFIG.autoReplyRunningAfterMs` went from 1 h to 15 min). Before: only `wants_info` and `unclear`, and 1 h in a running chat.
+- **Gates that stay.** The second read passed (`revisado` or `revisado:primera`), no validator problems, never a doubt, never email, not within 10 min of the Meta window closing, same path as a ✅ (a stale draft or an answered chat is dropped), 40 a day, 5 per run. ❌ on the card stops it.
+- **New gate.** `BOOKING_CONFIRM_RE`: a draft that tells the lead he is booked never goes out alone, because somebody still has to book it.
+- **Card.** The controls line and the thread say that Max sends it at 15 min and that ❌ stops it (`formatCard` with `autoAfterMs`, `replyDraftThread(action, { autoAfterMs })`).
+- **Switches.** `GUARDIAN_AUTO_REPLIES_ALL=off` goes back to the two simple intents; it is on by default, so nothing changed on Railway. `GUARDIAN_AUTO_REPLIES` and `GUARDIAN_AUTO_REPLIES_RUNNING` work as before.
+- **Fix found on the way.** `guardianCloseOpenCards` did not select `channel`, so the never-by-email rule of 2026-12-03 could not fire there. One email reply went out alone on 2026-12-08. The read now selects it, with a test on the select.
+- **Why (30 days of draft mode from 2026-11-19).** 165 reply cards: Max sent 37, a person approved 6, Sebastián answered 82 in the chat without touching the card, 39 expired with no answer. Calls booked within 21 days of the card: Max alone 5 of 32 leads, Sebastián 11 of 108, nobody 0 of 34. The approval rate cannot be a gate: 6 approvals in 165 cards. Small numbers: they say Max is no worse, not that he is measured as better.
+- **Deploy.** Railway `fff214a7` SUCCESS on `26ab279`, 2026-12-19 15:29 CR. The 15:30 run closed an expired strike through the new read with no error. No reply card was open at that moment, so the first send through the new rule had not happened yet when this was written.
+- **Signal cards are untouched.** Hot leads outside the FAQ, objections, call requests, media and a closed window still go to Sebastián. 108 of 166 fresh daytime signals waited over 2 h or were never answered in those 30 days.
+- **Voice notes, checked the same day (read only, not built).** GHL gives no transcript: a voice note is a message with an empty body and one attachment (`.ogg` on WhatsApp, `.mp4` on Instagram), and `GET /conversations/locations/{location}/messages/{id}/transcription` answers `CONVERSATIONS_MSG_RECORDING_NOT_FOUND` (that endpoint is for call recordings). Max already transcribes Slack audio with OpenAI Whisper (`transcribeAudio()`), and the key is read at boot, so guardian voice notes need no new key or service. Size: 132 of 625 cards for a lead who wrote in those 30 days were media (audio, image or file), 81 leads, 44 expired with no answer.
+- **Open.** The same booking read at 30 days on every reply type. Still not built: the price range by chat and voice notes (build order 1 of the conversation owner pilot).

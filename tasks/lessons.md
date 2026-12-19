@@ -557,3 +557,9 @@ missing. That second data point is the only reason the real cause was found.
 
 ## 2026-12-18: say what the agent read, not only what the test could not see
 - The step 0 summary said the replay "judges single turns against the real history". Ron read it as Max not reading the whole conversation. Max did get the full chat up to each turn; the limit was that his own earlier replies are never in a real thread. **Pattern:** state a test's limit as two plain sentences, what the agent was given and what was missing, and write the behaviour itself as a rule (the whole conversation is read before every message) so it is not left to inference.
+
+## 2026-12-19: a rule in lib/ is dead if the caller's select does not carry the field it reads
+- The never-by-email rule for auto replies (2026-12-03) lived in `autoReplyWaitMs()` as `row.channel === 'email'`, with a passing unit test. The only production caller read open cards with a `.select()` that did not list `channel`, so the field was always undefined and the rule never fired; one email reply went out alone five days later. **Pattern:** when a pure rule reads a new field of a row, add the field to every `.select()` that feeds it in the same PR, and add a test on the source of that select. A unit test of the rule alone proves nothing about production.
+
+## 2026-12-19: before asking for a new key or service, grep for the one already in the repo
+- The pilot spec said voice notes needed "the OpenAI key" with Ron's go, and I repeated it to him as an open approval. Max already had `transcribeAudio()` on Whisper, and the service already boots with that key. **Pattern:** before listing a paid key or a new service as something to approve, search the repo and the env variable names for it.
