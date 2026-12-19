@@ -1849,3 +1849,12 @@ Docs only. Ron confirmed one reading the spec had left open ([tasks/specs/guardi
 - Rows are written by hand on Ron's word, per sale. No tool for the team yet.
 - Not restated: `ad_attribution_monthly` rows of past months.
 - Of 17 won rows since 2026-10-01, 5 contacts have no ad anywhere in GHL and 2 have no GHL contact (cannot be credited).
+
+## 2026-12-18: Max keeps the ad behind each Instagram DM, off until configured (#664)
+
+- New `GET/POST /webhook/meta-instagram` on the health server (`handleMetaInstagramWebhook`, rules in `lib/igAdReferral.js`, test `test/ig-ad-referral.test.js`).
+- Meta sends the ad a person answered only on the `messages` webhook of the first DM (`message.referral.ad_id`, source ADS); there is no API to read it later. GHL kept it on 4 of 8 sampled leads.
+- Stores `agent_knowledge` `ig-ad:<Instagram user id>` = `<ad id>|<time>|<ad title>`, first ad wins, written directly (the `upsertKnowledge` guard refuses 16-digit runs). No message text. Max never answers.
+- Off (404) until `META_IG_VERIFY_TOKEN` and `META_APP_SECRET` exist on ng-pm-MAX. Not set yet.
+- Waiting on Ron in Meta: the app needs `instagram_manage_messages` and `pages_manage_metadata`, the webhook pointed at Max, and the Page subscribed to `messages`.
+- Not built: joining `ig-ad:` rows to the GHL contact and using them in the ad report. Wait for the first real events to confirm which id GHL keeps.
