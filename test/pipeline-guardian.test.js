@@ -177,6 +177,16 @@ check('reply card carries no draft', replyCard.includes('Con gusto. Para orienta
 check('reply card expiry is the Meta window in CR time', RL[4], 'Vence: 09:30 CR (ventana de Meta cierra 09:30)');
 check('reply card controls', RL[5], '✅ envía la sugerencia del hilo · ❌ descartar · Max le recuerda a los 15 min y a la hora');
 check('reply card link', RL[6], `🔗 ${LINK}`);
+{
+  // A card Max will send himself says so, and how to stop it (2026-12-19).
+  const autoCard = pg.formatCard({
+    kind: 'reply', step: 'reply', contactName: 'Mariana Solís', channel: 'whatsapp', intent: 'interested',
+    leadQuote: 'Vendo consultoría a empresas, me interesa', leadAt: NOW - 30 * MIN, stageName: 'Initial Contact',
+    draft: 'Con gusto. Qué vende?', problems: [], closesAt: NOW - 30 * MIN + 24 * H, contactLink: LINK, autoAfterMs: 15 * MIN,
+  }, { now: NOW });
+  check('reply card Max will send says when and how to stop it', autoCard.split('\n')[5], '✅ envía la sugerencia del hilo · ❌ para que no salga · si nadie contesta, Max la envía a los 15 min');
+  check('that card passes validateCard', pg.validateCard(autoCard), { ok: true, problems: [] });
+}
 check('thread carries the draft', pg.replyDraftThread({ draft: 'Con gusto. Qué vende?', problems: [] }).endsWith('\nCon gusto. Qué vende?'), true);
 check('reply card passes validateCard', pg.validateCard(replyCard), { ok: true, problems: [] });
 
@@ -450,26 +460,48 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   check('wants_info after 15 min is due', pg.autoReplyDue(r(), now), true);
   check('unclear after 15 min is due', pg.autoReplyDue(r({ intent: 'unclear' }), now), true);
   check('under 15 min is not due', pg.autoReplyDue(r({ created_at: new Date(now - 10 * M).toISOString() }), now), false);
-  check('a question (hot) is never auto', pg.autoReplyDue(r({ intent: 'question' }), now), false);
+  // Ron, 2026-12-19: every reply draft, whatever its intent. The two simple
+  // intents are still the scope with allIntents off (GUARDIAN_AUTO_REPLIES_ALL=off).
+  check('every reply intent is due after 15 min', ['question', 'interested', 'positive_not_ready', 'referral'].map((intent) => pg.autoReplyDue(r({ intent }), now)), [true, true, true, true]);
+  check('with allIntents off only the two simple intents go out', ['question', 'positive_not_ready', 'wants_info', 'unclear'].map((intent) => pg.autoReplyDue(r({ intent }), now, { allIntents: false })), [false, false, true, true]);
+  check('a draft that tells the lead he is booked is never auto', ['Perfecto, se lo agendo para el martes a las 10:00.', 'Listo, queda agendada la llamada para mañana.', 'Le confirmo la llamada para el jueves a las 3.'].map((draft) => pg.autoReplyDue(r({ draft }), now)), [false, false, false]);
+  check('a draft that proposes two times is still auto', pg.autoReplyDue(r({ draft: 'Con eso ya tengo una idea. Le propongo revisar su caso en una llamada corta: mañana martes a las 10:00 o el miércoles a las 15:00, cuál le queda mejor?' }), now), true);
   check('an invalid draft is never auto', pg.autoReplyDue(r({ problems: 'uses tú' }), now), false);
   check('a signal is never auto', pg.autoReplyDue(r({ kind: 'signal', status: 'signal' }), now), false);
   // Email replies are never sent on Max's own (2026-12-03).
   check('an email reply card is never auto', [pg.autoReplyDue(r({ channel: 'email' }), now), pg.autoReplyWaitMs(r({ channel: 'email' }))], [false, null]);
   check('a WhatsApp reply card is still auto', pg.autoReplyDue(r({ channel: 'whatsapp' }), now), true);
   // Second read and first reply only (Ron, 2026-11-19).
-  // Running chats (Ron, 2026-11-24): 1 h instead of 15 min, same gates.
-  check('running chat at 16 min is not due yet', pg.autoReplyDue(r({ last_error: 'revisado' }), now), false);
-  check('running chat after 1 h is due', pg.autoReplyDue(r({ last_error: 'revisado', created_at: new Date(now - 61 * M).toISOString() }), now), true);
-  check('running chat on the run 1 h after the card (59.5 min) is due', pg.autoReplyDue(r({ last_error: 'revisado', created_at: new Date(now - 59.5 * M).toISOString() }), now), true);
+  // Running chats (Ron, 2026-11-24; 15 min like a first reply since 2026-12-19, 1 h before), same gates.
+  check('running chat at 16 min is due', pg.autoReplyDue(r({ last_error: 'revisado' }), now), true);
+  check('running chat at 10 min is not due yet', pg.autoReplyDue(r({ last_error: 'revisado', created_at: new Date(now - 10 * M).toISOString() }), now), false);
+  check('running chat on the run 15 min after the card (14.5 min) is due', pg.autoReplyDue(r({ last_error: 'revisado', created_at: new Date(now - 14.5 * M).toISOString() }), now), true);
   check('running chat with the running switch off is never auto', pg.autoReplyDue(r({ last_error: 'revisado', created_at: new Date(now - 3 * H).toISOString() }), now, { running: false }), false);
   check('running chat Max doubts is never auto', pg.autoReplyDue(r({ last_error: 'duda: no sigue', created_at: new Date(now - 3 * H).toISOString() }), now), false);
-  check('running chat, hot intent, is never auto', pg.autoReplyDue(r({ last_error: 'revisado', intent: 'positive_not_ready', created_at: new Date(now - 3 * H).toISOString() }), now), false);
+  check('running chat, any reply intent, is auto; not with allIntents off', [pg.autoReplyDue(r({ last_error: 'revisado', intent: 'positive_not_ready', created_at: new Date(now - 3 * H).toISOString() }), now), pg.autoReplyDue(r({ last_error: 'revisado', intent: 'positive_not_ready', created_at: new Date(now - 3 * H).toISOString() }), now, { allIntents: false })], [true, false]);
   check('running chat, window closing in 5 min: no auto', pg.autoReplyDue(r({ last_error: 'revisado', created_at: new Date(now - 3 * H).toISOString(), window_closes_at: new Date(now + 5 * M).toISOString() }), now), false);
-  check('wait is 15 min for a first reply, 1 h for a running chat', [pg.autoReplyWaitMs(r()), pg.autoReplyWaitMs(r({ last_error: 'revisado' }))], [15 * M, 60 * M]);
+  check('wait is 15 min for a first reply and for a running chat', [pg.autoReplyWaitMs(r()), pg.autoReplyWaitMs(r({ last_error: 'revisado' }))], [15 * M, 15 * M]);
   // Timers fire on the run they are due, not the one after (card written ~30 s into a run).
   check('first reply on the run 15 min after the card (14.5 min) is due', pg.autoReplyDue(r({ created_at: new Date(now - 14.5 * M).toISOString() }), now), true);
   const runningNudge = pg.nudgeText({ kind: 'reply', contact_name: 'Ana', draft: 'Hola', intent: 'wants_info', status: 'drafted', mode: 'draft', last_error: 'revisado' }, 15, { autoReplies: true });
-  check('15 min reminder says Max answers at the hour', runningNudge.includes('Si nadie contesta, Max la envía a la 1 h.'), true);
+  check('15 min reminder: Max has sent by then, so it promises nothing later', runningNudge.includes('Si nadie'), false);
+  // The card's thread tells Sebastián before Max sends (2026-12-19).
+  const autoThread = pg.replyDraftThread({ draft: 'Hola, qué vende?', problems: [] }, { autoAfterMs: pg.autoReplyWaitMs(r()) });
+  check('thread says Max sends it in 15 min and how to stop it', autoThread.endsWith('\nSi nadie contesta en 15 min, Max la envía sola (❌ en la tarjeta para que no salga).'), true);
+  check('no such line for a draft Max doubts, an email card or with auto replies off', [
+    pg.replyDraftThread({ draft: 'Hola', problems: [], doubt: 'no sigue' }, { autoAfterMs: 15 * M }).includes('Max la envía sola'),
+    pg.replyDraftThread({ draft: 'Hola', problems: [] }, { autoAfterMs: pg.autoReplyWaitMs(r({ channel: 'email' })) }).includes('Max la envía sola'),
+    pg.replyDraftThread({ draft: 'Hola', problems: [] }).includes('Max la envía sola'),
+  ], [false, false, false]);
+  {
+    // The open-cards read must carry `channel`: without it the email rule above
+    // never fired in production and one email reply went out on 2026-12-08.
+    const SRC_AUTO = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+    const at = SRC_AUTO.indexOf('async function guardianCloseOpenCards');
+    check('index: the open-cards read selects channel', /\.select\('[^']*\bintent, channel\b[^']*'\)/.test(SRC_AUTO.slice(at, at + 600)), true);
+    check('index: the all-intents switch reaches the auto-reply options', /GUARDIAN_AUTO_REPLY_OPTS = \{ running: GUARDIAN_AUTO_REPLIES_RUNNING, allIntents: GUARDIAN_AUTO_REPLIES_ALL \}/.test(SRC_AUTO), true);
+    check('index: the thread is told when Max will send', /replyDraftThread\(\{[^}]*\}, \{ autoAfterMs \}\)/.test(SRC_AUTO), true);
+  }
   check('no such line when auto replies are off', pg.nudgeText({ kind: 'reply', contact_name: 'Ana', draft: 'Hola', intent: 'wants_info', status: 'drafted', mode: 'draft', last_error: 'revisado' }, 15).includes('Si nadie'), false);
   check('no such line at the 1 h reminder', pg.nudgeText({ kind: 'reply', contact_name: 'Ana', draft: 'Hola', intent: 'wants_info', status: 'drafted', mode: 'draft', last_error: 'revisado' }, 60, { autoReplies: true }).includes('Si nadie'), false);
   check('a reply Max doubts is never auto', pg.autoReplyDue(r({ last_error: 'duda: pregunta algo que ya contestó' }), now), false);
