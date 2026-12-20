@@ -563,3 +563,6 @@ missing. That second data point is the only reason the real cause was found.
 
 ## 2026-12-19: before asking for a new key or service, grep for the one already in the repo
 - The pilot spec said voice notes needed "the OpenAI key" with Ron's go, and I repeated it to him as an open approval. Max already had `transcribeAudio()` on Whisper, and the service already boots with that key. **Pattern:** before listing a paid key or a new service as something to approve, search the repo and the env variable names for it.
+
+## 2026-12-20: a function and a variable name do not prove a service works
+- I told Ron that Max "already has Whisper" and that voice notes needed no new key, because `transcribeAudio()` and `OPENAI_API_KEY` were in the code. OpenAI rejects that key: the last real Slack voice note (2026-11-26) had failed with 401, and the local copy fails too. He approved the build on a claim nobody had checked. **Pattern:** before saying an integration works, find its last real successful call (`agent_activity`, a log line, a row it writes) or make one harmless call. "The code exists", "the variable is set" and "it works" are three different checks: say which one was made.
