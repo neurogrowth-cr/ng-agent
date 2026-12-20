@@ -107,6 +107,7 @@ const voice = (msAgo, file = 'nota.ogg', over = {}) => inMsg(msAgo, '', { attach
   const good = { text: '  Hola, yo tengo una  consultora de recursos humanos y le vendo a empresas medianas. ', language: 'spanish', duration: 12.4, segments: [seg(0, 6, -0.21), seg(6, 12.4, -0.3)] };
   check('a clear Spanish note passes, spaces tidied', vn.transcriptVerdict(good), { ok: true, reason: null, text: 'Hola, yo tengo una consultora de recursos humanos y le vendo a empresas medianas.', seconds: 12.4 });
   check('English passes too', vn.transcriptVerdict({ ...good, language: 'english' }).ok, true);
+  check('the two-letter code and capitals are the same language', [vn.transcriptVerdict({ ...good, language: 'es' }).ok, vn.transcriptVerdict({ ...good, language: 'Spanish' }).ok, vn.transcriptVerdict({ ...good, language: 'pt' }).reason], [true, true, 'language']);
   check('nothing heard', vn.transcriptVerdict({ ...good, text: '   ' }).reason, 'no_text');
   check('longer than five minutes goes to a person', vn.transcriptVerdict({ ...good, duration: 301 }).reason, 'too_long');
   check('a language we do not sell in is not trusted', vn.transcriptVerdict({ ...good, language: 'portuguese' }).reason, 'language');
