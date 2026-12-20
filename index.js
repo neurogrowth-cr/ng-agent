@@ -15334,6 +15334,38 @@ async function runVocExtraction() {
   if (failed > 0) {
     await postToSlack(AGENT_CHANNEL, '⚠️ VoC extraction: ' + failed + ' call(s) failed (they will retry on the next run):\n' + failures.slice(0, 5).map(f => '• ' + f).join('\n'));
   }
+  return { ok, short, failed, candidates: candidates.length };
+}
+
+// One-shot VoC catch-up, for when the Monday run and its cap of 20 are the
+// wrong wait (2026-12-20: 27 sales calls pending after the listing fix, #645).
+// Set on Railway:  VOC_EXTRACT_RUN_ONCE="<any new token>"
+// On boot it runs the extraction, and runs it again while a pass came back
+// full and stored something, up to VOC_RUN_ONCE_MAX_PASSES. Same claim as the
+// other run-once jobs (see claimRunOnce); a repeat is harmless anyway, since a
+// recording already in marketing_voc is never extracted twice. Not wrapped in
+// wrapCronJob: it is not a cron.
+const VOC_RUN_ONCE_MAX_PASSES = 4;
+function vocRunOnceShouldContinue(result, pass) {
+  if (!result || pass >= VOC_RUN_ONCE_MAX_PASSES) return false;
+  return result.candidates >= VOC_MAX_EXTRACTS_PER_RUN && (result.ok + result.short) > 0;
+}
+async function runVocExtractionOnceIfRequested() {
+  const token = String(process.env.VOC_EXTRACT_RUN_ONCE || '').trim();
+  if (!token) return;
+  const key = `voc-extract-run-once:${token}`;
+  if (!await claimRunOnce('VoC run-once', key, 'voc-run-once')) return;
+  console.log(`VoC run-once: extracting now (token "${token}").`);
+  const total = { ok: 0, short: 0, failed: 0 };
+  let pass = 0;
+  for (;;) {
+    pass++;
+    const r = await runVocExtraction();
+    if (r) { total.ok += r.ok; total.short += r.short; total.failed += r.failed; }
+    if (!vocRunOnceShouldContinue(r, pass)) break;
+  }
+  await upsertKnowledge('process', key, `done|${new Date().toISOString()}`, 'voc-run-once');
+  console.log(`VoC run-once: done in ${pass} pass(es): ${total.ok} extracted, ${total.short} short-skipped, ${total.failed} failed.`);
 }
 
 function vocCountLabels(rows, getter) {
@@ -26859,6 +26891,7 @@ async function resolveBotIdentity() {
   await loadAndRegisterDynamicCrons();
   runOutcomeCardsOnceIfRequested().catch(err => console.error('Outcome cards run-once failed:', err.message));
   runCallFieldsBackfillOnceIfRequested().catch(err => console.error('Call fields backfill failed:', err.message));
+  runVocExtractionOnceIfRequested().catch(err => console.error('VoC run-once failed:', err.message));
   // Static infrastructure crons (not stored in DB)
   cron.schedule('0 7 15 * *', wrapCronJob('runPhase3Reconciliation', async (c) => { await runPhase3Reconciliation(c); }), { timezone: 'America/Costa_Rica' });
   console.log('Registered static cron: Phase 3 reconciliation (0 7 15 * *)');

@@ -13,7 +13,7 @@ const block = SRC.slice(
   SRC.indexOf('const VOC_TITLE_INCLUDE'),
   SRC.indexOf('// VoC extraction — Mondays 2:00 AM CR'),
 );
-const g = new Function(`${block}; return { vocIsSalesCallTitle, vocIsSalesCall,vocMeetingRecordingId, vocMeetingTranscriptText, vocProspectName, vocCountLabels, vocFormatCounts };`)();
+const g = new Function(`${block}; return { vocIsSalesCallTitle, vocIsSalesCall, vocRunOnceShouldContinue, vocMeetingRecordingId, vocMeetingTranscriptText, vocProspectName, vocCountLabels, vocFormatCounts };`)();
 
 const cases = [];
 const check = (name, got, want) => cases.push({ name, ok: JSON.stringify(got) === JSON.stringify(want), got, want });
@@ -45,6 +45,18 @@ check('a sales title needs no ledger row',
   g.vocIsSalesCall({ recording_id: 1, title: 'LinkedIn Flywheel - Sesión 1 a 1 - Ana Mora' }, new Set()), true);
 check('no ledger at all falls back to the title',
   g.vocIsSalesCall({ recording_id: 207518232, title: 'Impromptu Google Meet Meeting' }, null), false);
+
+// ── One-shot catch-up: when another pass is worth it ─────────────────────────
+check('a full pass that stored something asks for another',
+  g.vocRunOnceShouldContinue({ ok: 18, short: 2, failed: 0, candidates: 20 }, 1), true);
+check('a pass under the cap is the last one',
+  g.vocRunOnceShouldContinue({ ok: 7, short: 0, failed: 0, candidates: 7 }, 2), false);
+check('a full pass where everything failed stops, it would only repeat',
+  g.vocRunOnceShouldContinue({ ok: 0, short: 0, failed: 20, candidates: 20 }, 1), false);
+check('the pass limit ends a run that keeps coming back full',
+  g.vocRunOnceShouldContinue({ ok: 20, short: 0, failed: 0, candidates: 20 }, 4), false);
+check('a skipped run (no Fathom key) does not loop',
+  g.vocRunOnceShouldContinue(undefined, 1), false);
 
 // ── Recording id resolution ──────────────────────────────────────────────────
 check('explicit recording_id wins', g.vocMeetingRecordingId({ recording_id: 804583955, url: 'https://fathom.video/calls/1' }), '804583955');
