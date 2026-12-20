@@ -24830,10 +24830,17 @@ let _guardianVoiceDay = { day: '', count: 0 };
 let _guardianVoicePausedUntil = 0;
 
 // OpenAI refused the key or the account: Ron hears once a day, by DM only.
+// The process remembers the day it told him; the knowledge store carries that
+// across deploys. A store that fails to write cannot turn this into an hourly DM.
+let _guardianVoiceAlertDay = '';
 async function guardianVoiceKeyAlert(now) {
-  const key = `${GUARDIAN_KEY}:voice-key-alert:${guardian.crDay(now)}`;
-  if ((await hotReadKnowledge([key])).has(key)) return;
-  await upsertKnowledge('process', key, new Date(now).toISOString(), GUARDIAN_KEY);
+  const day = guardian.crDay(now);
+  if (_guardianVoiceAlertDay === day) return;
+  const key = `${GUARDIAN_KEY}:voice-key-alert:${day}`;
+  const told = (await hotReadKnowledge([key])).has(key);
+  _guardianVoiceAlertDay = day;
+  if (told) return;
+  try { await upsertKnowledge('process', key, 'sent', GUARDIAN_KEY); } catch (e) { console.warn(`[guardian] voice key alert not stored: ${e.message}`); }
   await slack.client.chat.postMessage({
     channel: RON_SLACK_ID,
     text: '⚠️ Max no puede transcribir las notas de voz de los prospectos: OpenAI rechazó la llave o la cuenta (variable OPENAI_API_KEY en Railway). Mientras tanto cada audio sigue llegando a Sebastián como antes. Este aviso sale una vez al día hasta que la llave funcione.',

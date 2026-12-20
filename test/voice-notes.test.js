@@ -205,12 +205,171 @@ const voice = (msAgo, file = 'nota.ogg', over = {}) => inMsg(msAgo, '', { attach
   check('index: only a file that is audio reaches Whisper', /const kind = guardianVoice\.fileKind\(buf, note\.ext\);\s+if \(kind !== 'audio'\) \{ refuse\(kind\); continue; \}/.test(SRC), true);
   check('index: the transcript is judged before it is used', /const verdict = guardianVoice\.transcriptVerdict\(await transcribeAudio\(buf, guardianVoice\.sendName\(note\), \{ verbose: true, timeoutMs: guardianVoice\.CONFIG\.transcribeTimeoutMs \}\)\);/.test(SRC) && /if \(!verdict\.ok\) \{ refuse\(verdict\.reason\); continue; \}/.test(SRC), true);
   check('index: a rejected key pauses the calls and tells Ron by DM', /if \(guardianVoice\.isAccountError\(err\)\) \{\s+_guardianVoicePausedUntil = now \+ guardianVoice\.CONFIG\.pauseAfterAccountErrorMs;/.test(SRC) && /channel: RON_SLACK_ID,\s+text: '⚠️ Max no puede transcribir las notas de voz/.test(SRC), true);
-  check('index: the key alert is once a day', /const key = `\$\{GUARDIAN_KEY\}:voice-key-alert:\$\{guardian\.crDay\(now\)\}`;\s+if \(\(await hotReadKnowledge\(\[key\]\)\)\.has\(key\)\) return;/.test(SRC), true);
+  check('index: the key alert is once a day, remembered by the process and by the store', /if \(_guardianVoiceAlertDay === day\) return;\s+const key = `\$\{GUARDIAN_KEY\}:voice-key-alert:\$\{day\}`;\s+const told = \(await hotReadKnowledge\(\[key\]\)\)\.has\(key\);\s+_guardianVoiceAlertDay = day;\s+if \(told\) return;/.test(SRC), true);
+  check('index: the key alert carries no error text and no key', /text: '⚠️ Max no puede transcribir las notas de voz de los prospectos: OpenAI rechazó la llave o la cuenta \(variable OPENAI_API_KEY en Railway\)\.[^']*',\s+\}\);/.test(SRC), true);
   check('index: Slack audio still asks Whisper for plain text', /response_format: verbose \? 'verbose_json' : 'text'/.test(SRC) && /async function transcribeAudio\(fileBuffer, filename, \{ verbose = false, timeoutMs = null \} = \{\}\)/.test(SRC), true);
   check('index: a transcribed note has its own verdict key', /const verdictId = \(analysis\.tail \|\| \[\]\)\.some\(\(m\) => m && m\.voiceNote\) \? `\$\{analysis\.newestId\}:voz` : analysis\.newestId;/.test(SRC), true);
   check('index: older voice notes are read only when a draft is written', /if \(needsDraft\) \{[\s\S]{0,400}guardianVoice\.contextVoiceNotes\(messages, \{ now \}\)[\s\S]{0,200}d = await guardianDraft\(\{ action, messages: forDraft, convo: c, cls, stageName \}, correlationId\);/.test(SRC), true);
   check('index: the transcript goes in the card thread', /const heardNote = analysis \? guardianVoice\.transcriptNote\(messages, \{ since: analysis\.lastAnswerAt \|\| 0 \}\) : '';/.test(SRC), true);
 }
 
-if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
-console.log('\nall voice note checks passed');
+// ── the download-and-transcribe block of index.js, run for real with stubs ──
+// The block is cut out of index.js as text and run with a fake network, a fake
+// Whisper, a fake knowledge store and a fake Slack, so what ships is what runs
+// here. Each `load()` is a fresh process: its own cache, day count and pause.
+async function ioChecks() {
+  const SRC = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  const from = SRC.indexOf('const _guardianVoiceCache = new Map();');
+  const to = SRC.indexOf('\n// An email thread comes back as ONE message', from);
+  check('io: the block is found in index.js', from > 0 && to > from, true);
+  if (!(from > 0 && to > from)) return;
+  const block = SRC.slice(from, to);
+
+  const OGG = Buffer.concat([Buffer.from('OggS', 'latin1'), Buffer.alloc(60)]);
+  const box = (type, payload = Buffer.alloc(0)) => { const b = Buffer.alloc(8 + payload.length); b.writeUInt32BE(8 + payload.length, 0); b.write(type, 4, 'latin1'); payload.copy(b, 8); return b; };
+  const hdlr = (kind) => box('hdlr', Buffer.concat([Buffer.alloc(8), Buffer.from(kind, 'latin1'), Buffer.alloc(12)]));
+  const VIDEO = Buffer.concat([box('ftyp', Buffer.from('mp42\0\0\0\0mp42isom', 'latin1')), box('moov', Buffer.concat([hdlr('vide'), hdlr('soun')])), Buffer.alloc(32)]);
+  const GOOD = { text: 'Hola, tengo una consultora y me interesa.', language: 'spanish', duration: 12.4, segments: [{ start: 0, end: 12.4, avg_logprob: -0.2, no_speech_prob: 0.02 }] };
+  const note = (id, ext = 'ogg') => ({ id, url: `${STORE}/${id}.${ext}`, ext, sendExt: vn.SEND_EXT[ext], at: NOW - 10 * MIN, offHost: false });
+  const rejected = () => Object.assign(new Error('401 Incorrect API key provided: sk-proj-xxxx'), { status: 401, code: 'invalid_api_key' });
+
+  function load({ files = {}, whisper = async () => GOOD, stored = new Set(), storeFails = false, on = true, config = {} } = {}) {
+    const calls = { fetch: [], whisper: [], bodyReads: 0, dms: [], stored: [] };
+    const fetchStub = async (url, opts) => {
+      calls.fetch.push({ url, opts });
+      const f = files[url];
+      if (f instanceof Error) throw f;
+      if (!f) return { ok: false, status: 404, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) };
+      return {
+        ok: true, status: 200,
+        headers: { get: (k) => (k === 'content-length' ? String(f.length != null && !Buffer.isBuffer(f) ? f.length : f.length) : null) },
+        arrayBuffer: async () => { calls.bodyReads++; return Buffer.isBuffer(f) ? f : f.body; },
+      };
+    };
+    const whisperStub = async (buf, name, opts) => { calls.whisper.push({ bytes: buf.length, name, opts }); return whisper(calls.whisper.length); };
+    const quiet = { warn() {}, log() {}, error() {} };
+    const api = new Function(
+      'fetch', 'transcribeAudio', 'guardian', 'guardianVoice', 'hotReadKnowledge', 'upsertKnowledge', 'slack', 'RON_SLACK_ID', 'GUARDIAN_KEY', 'GUARDIAN_VOICE_NOTES', 'console',
+      `${block}\nreturn { guardianVoiceTranscripts, guardianVoiceKeyAlert };`,
+    )(
+      fetchStub, whisperStub, pg, { ...vn, CONFIG: { ...vn.CONFIG, ...config } },
+      async (keys) => new Map(keys.filter((k) => stored.has(k)).map((k) => [k, 'sent'])),
+      async (kind, key, value) => { if (storeFails) throw new Error('store down'); calls.stored.push({ kind, key, value }); stored.add(key); },
+      { client: { chat: { postMessage: async (m) => { calls.dms.push(m); return { ok: true }; } } } },
+      'U_RON', 'guardian', on, quiet,
+    );
+    return { ...api, calls };
+  }
+
+  // 1. A WhatsApp voice note is downloaded, transcribed and remembered.
+  {
+    const n = note('abc123');
+    const g = load({ files: { [n.url]: OGG } });
+    const stats = {};
+    const out = await g.guardianVoiceTranscripts([n], stats, NOW);
+    check('io: the transcript comes back by message id', [...out], [['abc123', GOOD.text]]);
+    check('io: the run log counts it', stats.voice, { transcribed: 1, cached: 0, refused: 0, failed: 0, seconds: 12 });
+    check('io: the download follows no redirect and can be aborted', [g.calls.fetch[0].url, g.calls.fetch[0].opts.redirect, typeof g.calls.fetch[0].opts.signal.aborted], [n.url, 'error', 'boolean']);
+    check('io: Whisper gets the bytes, a clean name, the full answer and a time limit', g.calls.whisper, [{ bytes: OGG.length, name: 'voz_abc123.ogg', opts: { verbose: true, timeoutMs: vn.CONFIG.transcribeTimeoutMs } }]);
+    const again = await g.guardianVoiceTranscripts([n], stats, NOW + 15 * MIN);
+    check('io: the next run reuses it and spends nothing', [[...again], g.calls.fetch.length, g.calls.whisper.length, stats.voice.cached], [[['abc123', GOOD.text]], 1, 1, 1]);
+  }
+  // 2. A video never reaches Whisper, and is not downloaded twice.
+  {
+    const n = note('vid1', 'mp4');
+    const g = load({ files: { [n.url]: VIDEO } });
+    const stats = {};
+    const out = await g.guardianVoiceTranscripts([n], stats, NOW);
+    check('io: a video is refused before Whisper', [out.size, g.calls.whisper.length, stats.voice.refused], [0, 0, 1]);
+    await g.guardianVoiceTranscripts([n], stats, NOW + 15 * MIN);
+    check('io: a refused file is not downloaded again', g.calls.fetch.length, 1);
+  }
+  // 3. A file over the size cap is refused by its declared length, body unread.
+  {
+    const n = note('big1');
+    const g = load({ files: { [n.url]: { length: vn.CONFIG.maxBytes + 1, body: OGG } } });
+    const stats = {};
+    const out = await g.guardianVoiceTranscripts([n], stats, NOW);
+    check('io: too big is refused without reading the body', [out.size, g.calls.bodyReads, g.calls.whisper.length, stats.voice.refused], [0, 0, 0, 1]);
+  }
+  // 4. A download that fails is a failure, tried again another run.
+  {
+    const n = note('gone1');
+    const g = load({ files: {} });
+    const stats = {};
+    const out = await g.guardianVoiceTranscripts([n], stats, NOW);
+    check('io: a 404 is a failure, nothing transcribed, no alert', [out.size, stats.voice.failed, g.calls.whisper.length, g.calls.dms.length], [0, 1, 0, 0]);
+    await g.guardianVoiceTranscripts([n], stats, NOW + 15 * MIN);
+    check('io: a failed download is tried again', g.calls.fetch.length, 2);
+    const r = note('redir1');
+    const g2 = load({ files: { [r.url]: new TypeError('fetch failed: unexpected redirect') } });
+    const s2 = {};
+    check('io: a redirect ends as a failure, never thrown to the guardian', [(await g2.guardianVoiceTranscripts([r], s2, NOW)).size, s2.voice.failed], [0, 1]);
+  }
+  // 5. A transcript the checks reject is refused and remembered.
+  {
+    const n = note('quiet1');
+    const g = load({ files: { [n.url]: OGG }, whisper: async () => ({ text: 'Subtítulos realizados por la comunidad de Amara.org', language: 'spanish', duration: 3 }) });
+    const stats = {};
+    const out = await g.guardianVoiceTranscripts([n], stats, NOW);
+    check('io: an invented transcript is refused', [out.size, stats.voice.refused, stats.voice.transcribed], [0, 1, 0]);
+    await g.guardianVoiceTranscripts([n], stats, NOW + 15 * MIN);
+    check('io: and Whisper is not paid for it twice', g.calls.whisper.length, 1);
+  }
+  // 6. A rejected key: pause, one DM to Ron, nothing else changes.
+  {
+    const a = note('k1'), b = note('k2'), c = note('k3'), d = note('k4');
+    const g = load({ files: { [a.url]: OGG, [b.url]: OGG, [c.url]: OGG, [d.url]: OGG }, whisper: async () => { throw rejected(); } });
+    const stats = {};
+    const out = await g.guardianVoiceTranscripts([a, b], stats, NOW);
+    check('io: rejected key: nothing transcribed, the second note is not even downloaded', [out.size, stats.voice.failed, stats.voice.refused, stats.voice.keyRejected, g.calls.fetch.length], [0, 1, 1, true, 1]);
+    check('io: Ron gets one DM', [g.calls.dms.length, g.calls.dms[0].channel], [1, 'U_RON']);
+    check('io: the DM carries no error text and no key', /sk-|401|Incorrect/.test(g.calls.dms[0].text), false);
+    check('io: the day is stored without a date in the value', g.calls.stored, [{ kind: 'process', key: `guardian:voice-key-alert:${pg.crDay(NOW)}`, value: 'sent' }]);
+    await g.guardianVoiceTranscripts([c], stats, NOW + 30 * MIN);
+    check('io: during the pause OpenAI is not called', [g.calls.whisper.length, g.calls.fetch.length], [1, 1]);
+    await g.guardianVoiceTranscripts([c], stats, NOW + 61 * MIN);
+    check('io: after the pause it tries again, and the same day brings no second DM', [g.calls.whisper.length, g.calls.dms.length], [2, 1]);
+    await g.guardianVoiceTranscripts([d], stats, NOW + 26 * 60 * MIN);
+    check('io: the next day brings one more DM', g.calls.dms.length, 2);
+  }
+  // 7. The alert across deploys and with a broken store.
+  {
+    const n = note('k5');
+    const told = load({ files: { [n.url]: OGG }, whisper: async () => { throw rejected(); }, stored: new Set([`guardian:voice-key-alert:${pg.crDay(NOW)}`]) });
+    await told.guardianVoiceTranscripts([n], {}, NOW);
+    check('io: a new deploy the same day does not DM again', told.calls.dms.length, 0);
+    const broken = load({ files: { [n.url]: OGG, [note('k6').url]: OGG }, whisper: async () => { throw rejected(); }, storeFails: true });
+    await broken.guardianVoiceTranscripts([n], {}, NOW);
+    await broken.guardianVoiceTranscripts([note('k6')], {}, NOW + 61 * MIN);
+    check('io: a store that cannot write still means one DM a day, not one an hour', broken.calls.dms.length, 1);
+  }
+  // 8. A plain OpenAI error is not the key: no pause, no DM.
+  {
+    const a = note('e1'), b = note('e2');
+    let first = true;
+    const g = load({ files: { [a.url]: OGG, [b.url]: OGG }, whisper: async () => { if (first) { first = false; throw Object.assign(new Error('server error'), { status: 500 }); } return GOOD; } });
+    const stats = {};
+    const out = await g.guardianVoiceTranscripts([a, b], stats, NOW);
+    check('io: one failed call does not stop the next note', [[...out.keys()], stats.voice.failed, stats.voice.transcribed, g.calls.dms.length], [['e2'], 1, 1, 0]);
+  }
+  // 9. The day cap and the switch.
+  {
+    const notes = ['d1', 'd2', 'd3'].map((id) => note(id));
+    const g = load({ files: Object.fromEntries(notes.map((n) => [n.url, OGG])), config: { maxPerDay: 2 } });
+    const stats = {};
+    const out = await g.guardianVoiceTranscripts(notes, stats, NOW);
+    check('io: the day cap holds', [out.size, stats.voice.refused, g.calls.whisper.length], [2, 1, 2]);
+    const tomorrow = await g.guardianVoiceTranscripts([notes[2]], stats, NOW + 26 * 60 * MIN);
+    check('io: the cap starts again the next day', tomorrow.size, 1);
+    const off = load({ files: { [notes[0].url]: OGG }, on: false });
+    const s = {};
+    check('io: switched off, nothing is downloaded', [(await off.guardianVoiceTranscripts([notes[0]], s, NOW)).size, off.calls.fetch.length, s.voice], [0, 0, undefined]);
+    check('io: no notes, no work', [(await g.guardianVoiceTranscripts([], {}, NOW)).size, (await g.guardianVoiceTranscripts(null, {}, NOW)).size], [0, 0]);
+  }
+}
+
+ioChecks().catch((err) => { failures++; console.error(`FAIL io checks threw: ${err && err.stack ? err.stack : err}`); }).then(() => {
+  if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
+  console.log('\nall voice note checks passed');
+});
