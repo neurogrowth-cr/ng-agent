@@ -8584,7 +8584,11 @@ function isAudioFile(mimeType, filename) {
   return AUDIO_EXTENSIONS.includes(ext);
 }
 
-async function transcribeAudio(fileBuffer, filename) {
+// verbose: Whisper's full answer ({ text, language, duration, segments }) instead
+// of the text alone; the guardian uses it to judge a lead's voice note.
+// timeoutMs: give up after this long with one retry (the SDK default is 10 min),
+// so a slow answer cannot hold a guardian run.
+async function transcribeAudio(fileBuffer, filename, { verbose = false, timeoutMs = null } = {}) {
   const tmpPath = `/tmp/audio_${Date.now()}_${filename || 'audio.webm'}`;
   fs.writeFileSync(tmpPath, fileBuffer);
   try {
@@ -8592,7 +8596,10 @@ async function transcribeAudio(fileBuffer, filename) {
       const { File } = await import('node:buffer');
       globalThis.File = File;
     }
-    const transcription = await openai.audio.transcriptions.create({ file: fs.createReadStream(tmpPath), model: 'whisper-1', response_format: 'text' });
+    const transcription = await openai.audio.transcriptions.create(
+      { file: fs.createReadStream(tmpPath), model: 'whisper-1', response_format: verbose ? 'verbose_json' : 'text' },
+      timeoutMs ? { timeout: timeoutMs, maxRetries: 1 } : undefined,
+    );
     return transcription;
   } finally {
     try { fs.unlinkSync(tmpPath); } catch {}
@@ -24604,11 +24611,15 @@ function guardianLog(action, status, output, correlationId = null) {
 // agent_knowledge without the summary or the ficha (a quote can carry an email
 // or phone, which the knowledge store refuses).
 async function guardianClassify(convo, analysis, correlationId) {
-  const cached = _guardianVerdictCache.get(analysis.newestId);
+  // A voice note read as text is a different message from the same one seen as
+  // "[adjunto]": its verdict has its own key, so an earlier read of the bare
+  // attachment (stored while the audio could not be transcribed) is not reused.
+  const verdictId = (analysis.tail || []).some((m) => m && m.voiceNote) ? `${analysis.newestId}:voz` : analysis.newestId;
+  const cached = _guardianVerdictCache.get(verdictId);
   if (cached) return cached;
-  const key = `${GUARDIAN_KEY}:verdict:${analysis.newestId}`;
+  const key = `${GUARDIAN_KEY}:verdict:${verdictId}`;
   const stored = hotParse((await hotReadKnowledge([key])).get(key));
-  if (stored && stored.intent) { _guardianVerdictCache.set(analysis.newestId, stored); return stored; }
+  if (stored && stored.intent) { _guardianVerdictCache.set(verdictId, stored); return stored; }
   const prompt = guardian.buildClassifierPrompt({ contactName: convo.contactName || convo.fullName, tail: analysis.tail, faq: GUARDIAN_FAQ });
   let cls = null;
   for (let attempt = 0; attempt < 2 && !cls; attempt++) {
@@ -24622,7 +24633,7 @@ async function guardianClassify(convo, analysis, correlationId) {
       await guardianSleep(15000); // spec 5: reprompt once, 15 s backoff
     }
   }
-  _guardianVerdictCache.set(analysis.newestId, cls);
+  _guardianVerdictCache.set(verdictId, cls);
   await upsertKnowledge('process', key, JSON.stringify({ verdict: cls.verdict, intent: cls.intent, callRequest: cls.callRequest, faqCovered: cls.faqCovered, reason_es: cls.reason_es }), GUARDIAN_KEY);
   return cls;
 }
@@ -24803,6 +24814,83 @@ async function guardianMessages(convo) {
   const messages = await ghlGetFullConversationMessages(convo.id, guardian.THREAD_MAX_MESSAGES);
   if (convo.lastMessageDate) _guardianThreadCache.set(convo.id, { lastMessageDate: convo.lastMessageDate, messages });
   return messages;
+}
+
+// Voice notes a lead sends are read as text (Ron, 2026-12-20). GoHighLevel gives
+// no transcript, so the audio is downloaded and sent to OpenAI Whisper; the
+// rules (which message, which file, which transcript) live in lib/voiceNotes.js.
+// Fail closed: a note that cannot be read is left as it was, and the guardian
+// hands it to Sebastián as media, as before. GUARDIAN_VOICE_NOTES=off turns it off.
+const guardianVoice = require('./lib/voiceNotes');
+const GUARDIAN_VOICE_NOTES = String(process.env.GUARDIAN_VOICE_NOTES || 'on').toLowerCase() !== 'off';
+// Per process: message id -> { text } or { skip: reason }. A deploy forgets it,
+// and the notes still waiting are transcribed once more.
+const _guardianVoiceCache = new Map();
+let _guardianVoiceDay = { day: '', count: 0 };
+let _guardianVoicePausedUntil = 0;
+
+// OpenAI refused the key or the account: Ron hears once a day, by DM only.
+// The process remembers the day it told him; the knowledge store carries that
+// across deploys. A store that fails to write cannot turn this into an hourly DM.
+let _guardianVoiceAlertDay = '';
+async function guardianVoiceKeyAlert(now) {
+  const day = guardian.crDay(now);
+  if (_guardianVoiceAlertDay === day) return;
+  const key = `${GUARDIAN_KEY}:voice-key-alert:${day}`;
+  const told = (await hotReadKnowledge([key])).has(key);
+  _guardianVoiceAlertDay = day;
+  if (told) return;
+  try { await upsertKnowledge('process', key, 'sent', GUARDIAN_KEY); } catch (e) { console.warn(`[guardian] voice key alert not stored: ${e.message}`); }
+  await slack.client.chat.postMessage({
+    channel: RON_SLACK_ID,
+    text: '⚠️ Max no puede transcribir las notas de voz de los prospectos: OpenAI rechazó la llave o la cuenta (variable OPENAI_API_KEY en Railway). Mientras tanto cada audio sigue llegando a Sebastián como antes. Este aviso sale una vez al día hasta que la llave funcione.',
+  });
+}
+
+// notes: [{ id, url, ext, sendExt }] from lib/voiceNotes. Returns Map(id -> text)
+// with the ones that could be read. Never throws.
+async function guardianVoiceTranscripts(notes, stats, now = Date.now()) {
+  const out = new Map();
+  if (!GUARDIAN_VOICE_NOTES || !notes || !notes.length) return out;
+  const v = stats.voice || (stats.voice = { transcribed: 0, cached: 0, refused: 0, failed: 0, seconds: 0 });
+  const day = guardian.crDay(now);
+  if (_guardianVoiceDay.day !== day) _guardianVoiceDay = { day, count: 0 };
+  for (const note of notes) {
+    const hit = _guardianVoiceCache.get(note.id);
+    if (hit) { if (hit.text) { out.set(note.id, hit.text); v.cached++; } continue; }
+    if (now < _guardianVoicePausedUntil || _guardianVoiceDay.count >= guardianVoice.CONFIG.maxPerDay) { v.refused++; continue; }
+    const refuse = (reason) => { _guardianVoiceCache.set(note.id, { skip: reason }); v.refused++; };
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), guardianVoice.CONFIG.downloadTimeoutMs);
+    try {
+      // redirect 'error': the file is read from GoHighLevel's storage and nowhere else.
+      const res = await fetch(note.url, { redirect: 'error', signal: ctl.signal });
+      if (!res.ok) throw new Error(`download ${res.status}`);
+      if (Number(res.headers.get('content-length') || 0) > guardianVoice.CONFIG.maxBytes) { refuse('too_big'); continue; }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > guardianVoice.CONFIG.maxBytes) { refuse('too_big'); continue; }
+      const kind = guardianVoice.fileKind(buf, note.ext);
+      if (kind !== 'audio') { refuse(kind); continue; }
+      _guardianVoiceDay.count++;
+      const verdict = guardianVoice.transcriptVerdict(await transcribeAudio(buf, guardianVoice.sendName(note), { verbose: true, timeoutMs: guardianVoice.CONFIG.transcribeTimeoutMs }));
+      v.seconds += Math.round(verdict.seconds || 0);
+      if (!verdict.ok) { refuse(verdict.reason); continue; }
+      _guardianVoiceCache.set(note.id, { text: verdict.text });
+      out.set(note.id, verdict.text);
+      v.transcribed++;
+    } catch (err) {
+      v.failed++;
+      console.warn(`[guardian] voice note ${note.id}: ${String((err && err.message) || err).slice(0, 160)}`);
+      if (guardianVoice.isAccountError(err)) {
+        _guardianVoicePausedUntil = now + guardianVoice.CONFIG.pauseAfterAccountErrorMs;
+        v.keyRejected = true;
+        await guardianVoiceKeyAlert(now).catch((e) => console.warn(`[guardian] voice key alert failed: ${e.message}`));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return out;
 }
 
 // An email thread comes back as ONE message whose body is our own email, even
@@ -25033,19 +25121,32 @@ async function guardianRun(now, mode, stats, correlationId) {
       if (!convo && !campaignSilent && !lastWordIds.has(card.contactId) && cardsToday >= GUARDIAN_MAX_CARDS_PER_DAY) { stats.dayCapHit = true; skip('day_cap'); return; }
       // Email threads expanded into their records, each reduced to the words that
       // email added (no HTML, no quoted original).
-      const messages = await guardianExpandEmail(await guardianMessages(c));
+      let messages = await guardianExpandEmail(await guardianMessages(c));
       stats.leadsRead++;
-      const thread = guardian.threadState(messages, { isAutomatedBody: strikeIsAutomatedBody });
+      let thread = guardian.threadState(messages, { isAutomatedBody: strikeIsAutomatedBody });
       if (campaignSilent) stats.campaignRead = (stats.campaignRead || 0) + 1;
       if (guardian.campaignSkip({ fromSilentPath: !convo, inCampaign: campaignSilent, leadSpokeLast: thread.leadSpokeLast })) { skip('backlog_campaign'); return; }
       // Email replies count as the lead writing (2026-12-03: they were skipped as
       // lead_waiting_unanalyzed and no card was made).
-      const analysis = thread.leadSpokeLast
-        ? hotReplies.analyzeThread(messages, { isAutomatedBody: strikeIsAutomatedBody, leadChannels: guardian.GUARDIAN_LEAD_CHANNELS })
-        : null;
+      const waitingRun = (msgs) => hotReplies.analyzeThread(msgs, { isAutomatedBody: strikeIsAutomatedBody, leadChannels: guardian.GUARDIAN_LEAD_CHANNELS });
+      let analysis = thread.leadSpokeLast ? waitingRun(messages) : null;
       let cls = null;
       if (analysis) {
         if (now - analysis.newestAt < guardian.CONFIG.settleMs) { skip('settling'); return; }
+        // Voice notes among the lead's waiting messages are read as text before
+        // anything is decided (Ron, 2026-12-20). One that cannot be read leaves
+        // the run as media, and it goes to Sebastián as before.
+        if (GUARDIAN_VOICE_NOTES && guardian.waitingHasMedia(analysis)) {
+          const since = analysis.lastAnswerAt || 0;
+          const offHost = guardianVoice.offHostWaiting(analysis.tail, { since });
+          if (offHost) { stats.voiceOffHost = (stats.voiceOffHost || 0) + offHost; console.warn(`[guardian] voice note stored on an unknown host (${c.contactId}): not downloaded`); }
+          const heard = await guardianVoiceTranscripts(guardianVoice.waitingVoiceNotes(analysis.tail, { since, now }), stats, now);
+          if (heard.size) {
+            messages = guardianVoice.applyTranscripts(messages, heard);
+            thread = guardian.threadState(messages, { isAutomatedBody: strikeIsAutomatedBody });
+            analysis = waitingRun(messages) || analysis;
+          }
+        }
         cls = await guardianClassify(c, analysis, correlationId);
         stats.classified++;
       }
@@ -25062,8 +25163,14 @@ async function guardianRun(now, mode, stats, correlationId) {
 
       let d = { draft: '', problems: [], reason_es: '' };
       const needsDraft = action.kind === 'reply' || action.kind === 'strike' || (action.kind === 'signal' && ['outside_faq', 'objection'].includes(action.reason));
-      if (needsDraft) d = await guardianDraft({ action, messages, convo: c, cls, stageName }, correlationId);
-      else if (action.kind === 'signal') {
+      if (needsDraft) {
+        // Older voice notes of the same chat, so the draft never asks what the
+        // lead already said in an audio. Only when a draft is written.
+        const forDraft = GUARDIAN_VOICE_NOTES
+          ? guardianVoice.applyTranscripts(messages, await guardianVoiceTranscripts(guardianVoice.contextVoiceNotes(messages, { now }), stats, now))
+          : messages;
+        d = await guardianDraft({ action, messages: forDraft, convo: c, cls, stageName }, correlationId);
+      } else if (action.kind === 'signal') {
         const free = action.reason === 'call_request' ? await guardianFreeSlotLabels() : [];
         d.draft = action.reason === 'media'
           ? 'Le mandó un audio, una foto o un archivo: Max no puede verlo. Ábralo y contéstele usted.'
@@ -25117,6 +25224,14 @@ async function guardianRun(now, mode, stats, correlationId) {
         ? await slack.client.chat.postMessage({ channel: GUARDIAN_SETTER_SLACK_ID, text: cardText, metadata: { event_type: GUARDIAN_EVENT, event_payload: { action_id: actionId } } })
         : await guardianPostShadowCard(cardText);
       await supabase.from('guardian_actions').update({ slack_channel_id: posted.channel, slack_message_ts: posted.ts, updated_at: new Date().toISOString() }).eq('id', actionId);
+      // What the lead said in a voice note, in the card's thread: Sebastián reads
+      // it instead of playing the audio. Max's own thread messages are never sent
+      // to the lead (pickSendText only takes a reply from Sebastián or Ron).
+      const heardNote = analysis ? guardianVoice.transcriptNote(messages, { since: analysis.lastAnswerAt || 0 }) : '';
+      if (heardNote) {
+        await guardianThreadReply(posted.channel, posted.ts, heardNote)
+          .catch((e) => console.warn(`[guardian] voice transcript thread failed ${actionId}: ${e.message}`));
+      }
       // Light reply card: Max's draft goes in the thread. ✅ still sends row.draft;
       // a reply in the thread by Sebastián or Ron is sent instead (pickSendText
       // ignores Max's own message).
