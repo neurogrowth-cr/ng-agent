@@ -640,7 +640,8 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   check('index: old waiting marked read only after handling', /await handle\(w\.convo, w\.card\);\s*if \(w\.memoKey\) _guardianOldSeen\.set/.test(SRC2), true);
   check('index: email repliers are not held by the silent day cap', /!lastWordIds\.has\(card\.contactId\) && cardsToday >= GUARDIAN_MAX_CARDS_PER_DAY/.test(SRC2), true);
   const cw = SRC2.indexOf("if (openConvos.has(c.id)) { skip('card_waiting'); return; }");
-  check('index: card_waiting still checked before reading', cw > 0 && cw < SRC2.indexOf('const messages = await guardianExpandEmail(await guardianMessages(c));'), true);
+  // `let` since 2026-12-20: a transcribed voice note replaces the thread read here.
+  check('index: card_waiting still checked before reading', cw > 0 && cw < SRC2.indexOf('let messages = await guardianExpandEmail(await guardianMessages(c));'), true);
 }
 
 if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
