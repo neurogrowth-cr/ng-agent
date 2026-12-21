@@ -170,6 +170,13 @@ t('index.js wires the job: dry by default, the RPC, the cron and its liveness en
   assert.ok(/runLostReasonFill:\s+'0 16 \* \* \*'/.test(src));
 });
 
+t('index.js has the boot run-once, claimed before it runs and called at boot', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
+  const body = src.slice(src.indexOf('async function runLostReasonFillOnceIfRequested()'));
+  assert.ok(body.indexOf('claimRunOnce(') > 0 && body.indexOf('claimRunOnce(') < body.indexOf('await runLostReasonFill('));
+  assert.ok(src.includes("runLostReasonFillOnceIfRequested().catch("));
+});
+
 (async () => {
   for (const [name, fn] of tests) { await fn(); console.log(`ok - ${name}`); }
   console.log(`\n${tests.length} tests passed`);
