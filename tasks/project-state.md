@@ -1933,3 +1933,13 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Verified.** 20:45 CR: Ron sent Max a voice note in Slack and the production log shows `Audio transcribed (audio_message.m4a)` followed by the text. OpenAI accepts Kai's key for `whisper-1`, which the key entry of the same day (#675) left open.
 - **Still not verified.** A lead's voice note through the guardian: the download from GHL storage and Whisper's `verbose_json` answer, which `transcriptVerdict` reads. The Slack path asks Whisper for plain text only. The first one shows as a `voice` entry in the guardian run log and as a transcript in the card thread.
 - **Open.** Look at the `voice` counts of the first days (transcribed, refused, failed) to see whether the checks refuse too much. The comparison with the 109 local transcripts of step 0 needs a working key on Ron's computer: the local copy is still the rejected one.
+
+## 2026-12-21: loss reason is live, and Max asks the closer when REVI cannot say (#676, #679)
+
+- **Live since 2026-12-20.** Ron's go in chat. Dash migration applied (`ng_fill_outcome_lost_reason`), `LOST_REASON_FILL_MODE=live` on Railway, lookback at 14. First run through the boot one-shot `LOST_REASON_FILL_RUN_ONCE=<new token>` (#676, same claim as the other run-once jobs), 150 days: 63 without a reason, 27 filled, 6 unclear, 30 with no REVI call. Checked against the portal rows.
+- **Asking the closer (#679).** After the daily fill, each outcome that ended `no_call` or `unclear` gets one DM to its closer with one reaction per reason (`lib/lostReasonFill.js`: `pickAsks`, `buildAskMessage`, `ASK_OPTIONS`). The tap is reaction Route -0.42, found by message metadata `lost_reason_ask`; it writes through the same RPC and Max confirms in the thread. Only the asked closer or Ron can answer.
+- **Limits.** Once per outcome (`lost-reason-ask:<appointment id>`). A no-call outcome waits 24 h for REVI; nothing older than 14 days; 5 per closer per run. Unmapped closers go to `reportUnmappedClosers`.
+- **Switch.** `LOST_REASON_ASK_MODE=live` arms the DMs. Off by default: Max only logs how many it would ask.
+- **Tests.** `test/lost-reason-fill.test.js`, 27.
+- **Not verified.** The first 16:00 cron run of the fill, and a real DM and tap round trip of the question (nothing was pending in the last 14 days on 2026-12-21).
+- **Open.** Ron: set `LOST_REASON_ASK_MODE=live` on Railway.
