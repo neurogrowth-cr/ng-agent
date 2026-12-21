@@ -1904,3 +1904,16 @@ Ron's decision ("Sí, constrúyela", 2026-12-20), building ruling 9 of the conve
 - This proves #645 live: the team key lists Ron by `recorded_by[]`, Jose's personal key lists his own account, and the ledger rule works.
 - Left for the Monday cron: 4 of Jose's "Impromptu" sales calls (2 on the company address, 2 on the gmail one).
 - The token's claim stayed at `started`; the next boot 15 minutes or more later retries it, which only picks up what is still missing.
+
+## 2026-12-20: Max fills the loss reason from REVI, in dry run (#671)
+
+Ron asked to fill the empty loss reason from REVI: no lost or disqualified outcome since August had one, so the dash's "Top loss reason" read Unknown.
+
+- **Job.** `runLostReasonFill`, hardcoded cron `0 16 * * *` CR, in the liveness map. Logic in `lib/lostReasonFill.js`; `index.js` only wires clients, the model call, the marker and the write.
+- **What it does.** Lost and disqualified outcomes with no `lost_reason`, last 14 days. The prospect's newest REVI scored call not after the outcome (by email, else by GHL appointment id on `revi.call_ledger`). The light model picks one value of the dash picklist (without `no_response` and `ghosted`) or "unclear". Scores and coaching critique never enter the prompt.
+- **Write.** Portal RPC `ng_fill_outcome_lost_reason` (dash #797) through `portalWriterPg`. It only fills an empty reason and keeps an objection already set.
+- **Memory.** `agent_knowledge` key `lost-reason:<appointment id>` for filled, already filled and unclear. No REVI call: not marked, retried while inside the lookback. A failed model answer or write: not marked.
+- **Switches.** `LOST_REASON_FILL_MODE=live` arms it (off by default). `LOST_REASON_FILL_LOOKBACK_DAYS` for a backfill, `LOST_REASON_FILL_MAX_PER_RUN` (40).
+- **Dry run, real data, 150 days.** 63 without a reason: 28 would be filled, 5 unclear, 30 with no REVI call. `node scripts/lost-reason-fill-dry.js --days 150`.
+- **Tests.** `test/lost-reason-fill.test.js`, 17.
+- **Open.** Ron: apply the dash migration, then set `LOST_REASON_FILL_MODE=live` on Railway (and the 150-day lookback for the first run only). Then check the first live summary line against the portal rows. Recipe: `~/automations/ops/recipes/lost-reason-fill.md`.
