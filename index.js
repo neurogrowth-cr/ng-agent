@@ -3,6 +3,7 @@ const { logActivity, newCorrelationId } = require('./lib/activityLog');
 const leadVolume = require('./lib/leadVolume');
 const leadPostHeal = require('./lib/leadPostHeal');
 const firstTouchAdLib = require('./lib/firstTouchAd');
+const igAdText = require('./lib/igAdText');
 const adAttribution = require('./lib/adAttribution');
 const outcomeList = require('./lib/outcomeList');
 const hotReplies = require('./lib/hotReplies');
@@ -14844,7 +14845,9 @@ async function getLeadAdSourceTool(input = {}) {
       const first = c.dateAdded ? c.dateAdded.slice(0, 10) : 'unknown date';
       const tags = (c.tags || []).map(t => String(t).toLowerCase());
       const stage = status || (tags.includes('won-deal') ? 'won' : tags.includes('call-showed') ? 'call held' : tags.includes('call-booked') ? 'call booked' : 'lead');
-      const src = ad
+      const src = igAdText.isUnknownIgAd(c)
+        ? 'an Instagram ad, which one is not known (the chat opened with the ad\'s button text, GHL did not record the ad)'
+        : ad
         ? `ad *${ad.adName || `ad ${ad.adId}`}*${ad.campaign ? ` · campaign ${ad.campaign}` : ''}${ad.adSet ? ` · ad set ${ad.adSet}` : ''} (${a.medium || 'meta'})`
         : `organic, no ad (${a.medium || a.sessionSource || 'unknown channel'})`;
       lines.push(`• ${name}: ${src} · first contact ${first} · status: ${stage}`);
@@ -16674,6 +16677,10 @@ async function handleGHLWebhook(req, res) {
         // stays as is. Fire-and-forget: never delays the card.
         const leadAd = firstTouchAdLib.firstTouchAd(ghlContact);
         if (contactId && leadAd) stampFirstTouchAd(contactId, leadAd);
+        // No ad on an Instagram lead: the chat itself may show it came from one
+        // (lib/igAdText.js). The hourly sweep reads again the ones whose button
+        // text arrives a few seconds after this webhook.
+        else if (contactId && leadChannelKey === 'instagram') markIgAdLeadAtIntake(ghlContact);
         if (isSelfServe) console.log(`GHL lead ${contactId} detected as SELF-SERVE (source="${sourceRaw}", contactSource="${ghlContact?.source || ''}") — no setter DM, no claim card`);
 
         console.log('GHL parsed:', { fullName, email, phone, source, assignedTo: resolvedAssignedTo, contactId });
@@ -16941,6 +16948,97 @@ async function stampFirstTouchAd(contactId, ad) {
     console.error(`first-touch ad stamp threw for ${contactId}:`, e.message);
   }
 }
+
+// ─── INSTAGRAM ADS GHL DID NOT RECORD (lib/igAdText.js) ─────────────────────
+// Recognizes, from the button text the chat opens with, the Instagram leads
+// that came from one of our ads and that GHL left without one, and marks the
+// contact: source "Instagram Ads" (only when empty) and "Anuncio de origen"
+// saying the ad is not known (Ron, 2026-12-20). Never writes a guessed ad.
+// Spec: ~/automations/ops/recipes/ig-ad-text.md. Kill switch: IG_AD_TEXT=off.
+const IG_AD_TEXT_ON = process.env.IG_AD_TEXT !== 'off';
+const IG_AD_SWEEP_HOURS = 48;
+const IG_AD_TEXTS_STALE_MS = 3 * 24 * 60 * 60 * 1000;
+
+async function loadIgAdTexts() {
+  const { data, error } = await supabase.from('agent_knowledge')
+    .select('value').eq('category', 'process').eq('key', igAdText.TEXTS_KEY).maybeSingle();
+  if (error) throw new Error(`button texts read: ${error.message}`);
+  return igAdText.parseTextsSetting(data?.value);
+}
+
+// Reads the button texts from Meta and adds them to the setting. A Meta failure
+// keeps the texts already known.
+async function refreshIgAdTexts() {
+  const known = await loadIgAdTexts();
+  try {
+    const fresh = await igAdText.fetchButtonTexts(adAttributionDeps());
+    if (!fresh.length) throw new Error('no Instagram DM ad shows a button text');
+    const setting = { texts: igAdText.mergeTexts(known.texts, fresh), readAt: new Date().toISOString() };
+    const { error } = await supabase.from('agent_knowledge').upsert({
+      category: 'process', key: igAdText.TEXTS_KEY, value: JSON.stringify(setting),
+      source: 'ig-ad-text', user_id: RON_SLACK_ID, visibility: 'shared', updated_at: setting.readAt,
+    }, { onConflict: 'category,key' });
+    if (error) console.error('ig ad text: setting not saved:', error.message);
+    return setting;
+  } catch (e) {
+    console.warn(`ig ad text: button texts not read from Meta (${e.message}), using ${known.texts.length} known`);
+    return known;
+  }
+}
+
+// Reads the chat of one contact and marks it on a match. Returns the verdict.
+async function markIgAdLead(contact, texts) {
+  const deps = adAttributionDeps();
+  const { verdict, position } = await igAdText.recognizeIgAdLead(deps, contact, texts);
+  if (verdict !== 'match') return verdict;
+  const field = (await ghlLocationCustomFields())
+    .find((f) => String(f.name || '').trim().toLowerCase() === firstTouchAdLib.AD_FIELD_NAME.toLowerCase());
+  await deps.ghl('PUT', `/contacts/${contact.id}`, igAdText.markBody(contact, field && field.id));
+  console.log(`ig ad text: ${contact.id} marked as an Instagram ad lead (button text was message ${position})`);
+  logActivity({ event_type: 'ghl_update', event_source: 'ghl', action: 'ig_ad_text_marked', correlation_id: newCorrelationId(), output: { contact_id: contact.id, position } });
+  return 'marked';
+}
+
+// Fire-and-forget from the lead webhook: never delays or breaks the card.
+async function markIgAdLeadAtIntake(contact) {
+  if (!IG_AD_TEXT_ON) return;
+  try { await markIgAdLead(contact, (await loadIgAdTexts()).texts); }
+  catch (e) { console.error(`ig ad text at intake failed for ${contact?.id}:`, e.message); }
+}
+
+async function runIgAdTextSweep(correlationId, { now = Date.now() } = {}) {
+  if (!IG_AD_TEXT_ON) return { skipped: true };
+  const { texts, readAt } = await refreshIgAdTexts();
+  if (!texts.length) throw new Error('no button text known: Meta gave none and the setting is empty, nobody was checked');
+  const { data: rows, error } = await supabase.from('lead_posts')
+    .select('contact_id, source').eq('channel', 'instagram').is('personal_excluded_at', null)
+    .gte('posted_at', new Date(now - IG_AD_SWEEP_HOURS * 60 * 60 * 1000).toISOString()).limit(1000);
+  if (error) throw new Error(`lead_posts read: ${error.message}`);
+  const verdicts = {};
+  for (const row of rows || []) {
+    let verdict;
+    try { verdict = await markIgAdLead(await ghlGetContact(row.contact_id), texts); }
+    catch (e) { verdict = 'error'; console.error(`ig ad text: ${row.contact_id} failed: ${e.message}`); }
+    verdicts[verdict] = (verdicts[verdict] || 0) + 1;
+    // The weekly lead count reads the card's source, so it says paid as well.
+    if ((verdict === 'marked' || verdict === 'already_marked') && row.source === 'Social media') {
+      const { error: upErr } = await supabase.from('lead_posts').update({ source: 'Paid Social' }).eq('contact_id', row.contact_id);
+      if (upErr) console.error(`ig ad text: lead_posts source not updated for ${row.contact_id}: ${upErr.message}`);
+    }
+  }
+  console.log(`ig ad text sweep: ${(rows || []).length} Instagram leads in ${IG_AD_SWEEP_HOURS}h, ${JSON.stringify(verdicts)}`);
+  await logActivity({ event_type: 'audit', event_source: 'cron', action: 'ig_ad_text_sweep', status: verdicts.error || verdicts.no_contact ? 'degraded' : 'ok', output: { leads: (rows || []).length, verdicts, texts: texts.length, texts_read_at: readAt }, correlation_id: correlationId });
+  // The work above is done; these make the run show as failed.
+  // A failed contact read comes back as no contact, so both count.
+  const unread = (verdicts.error || 0) + (verdicts.no_contact || 0);
+  if (unread && unread === (rows || []).length) throw new Error(`none of the ${unread} Instagram leads could be read`);
+  if (!readAt || now - Date.parse(readAt) > IG_AD_TEXTS_STALE_MS) throw new Error(`button texts not read from Meta since ${readAt || 'never'}: an edited ad would go unseen`);
+  return { ok: true, verdicts };
+}
+
+// Hourly at :25 CR. Declared in STATIC_CRON_SCHEDULES.
+cron.schedule('25 * * * *', wrapCronJob('runIgAdTextSweep', async (c) => { await runIgAdTextSweep(c); }), { timezone: 'America/Costa_Rica' });
+console.log('Registered static cron: Instagram ad leads by button text (25 * * * *)');
 
 // ─── REVERSE-MIRROR: GHL claim → Slack post update ───────────────────────────
 // Setter assigns a contact in GHL UI directly (no Slack ✋/✅) → GHL workflow
@@ -26563,6 +26661,7 @@ const STATIC_CRON_SCHEDULES = {
   runCronLivenessAudit:         '30 7 * * *',
   runGhlWorkflowDriftCheck:     '45 7 * * *',
   runLeadVolumeWatchdog:        '5 * * * *',
+  runIgAdTextSweep:             '25 * * * *',
   runEmailReplyPoller:          '0 8-20 * * 1-5',
   runFulfillmentStandup:        '0 9 * * 1-5',
   runGhlRevopsReconciliation:   '30 20 * * *',
