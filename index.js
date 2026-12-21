@@ -16959,7 +16959,8 @@ async function stampFirstTouchAd(contactId, ad) {
 // contact: source "Instagram Ads" (only when empty) and "Anuncio de origen"
 // saying the ad is not known (Ron, 2026-12-20). When the chat also opens with
 // an ad's own video, the sweep replaces that value with the ad's name, saying
-// it was deduced (lib/igAdVideo.js; Ron, 2026-12-21).
+// it was deduced; between two ads, the closest in time to the person's reply
+// (lib/igAdVideo.js; Ron, 2026-12-21).
 // Spec: ~/automations/ops/recipes/ig-ad-text.md. Kill switch: IG_AD_TEXT=off.
 const IG_AD_TEXT_ON = process.env.IG_AD_TEXT !== 'off';
 const IG_AD_SWEEP_HOURS = 48;
@@ -17063,7 +17064,7 @@ async function runIgAdTextSweep(correlationId, { now = Date.now() } = {}) {
     }
   }
   const noLength = igAdVideo.adsWithoutLength(ads).map((a) => a.name);
-  if (noLength.length) console.warn(`ig ad video: no lead can be given an ad while the video length of these is not known: ${noLength.join(', ')}`);
+  if (noLength.length) console.warn(`ig ad video: Meta gives no video length for these, so their leads stay unnamed: ${noLength.join(', ')}`);
   console.log(`ig ad text sweep: ${(rows || []).length} Instagram leads in ${IG_AD_SWEEP_HOURS}h, ${JSON.stringify(verdicts)}, ad by video ${JSON.stringify(naming)}`);
   await logActivity({ event_type: 'audit', event_source: 'cron', action: 'ig_ad_text_sweep', status: verdicts.error || verdicts.no_contact ? 'degraded' : 'ok', output: { leads: (rows || []).length, verdicts, naming, ads_without_length: noLength, texts: texts.length, texts_read_at: readAt }, correlation_id: correlationId });
   // The work above is done; these make the run show as failed.

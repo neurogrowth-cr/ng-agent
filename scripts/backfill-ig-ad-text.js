@@ -87,7 +87,7 @@ async function main() {
     .find((f) => String(f.name || '').trim().toLowerCase() === AD_FIELD_NAME.toLowerCase());
   if (!field) throw new Error(`GHL custom field "${AD_FIELD_NAME}" does not exist, nothing written`);
   const ads = BY_VIDEO ? await video.readAdVideos({ meta }, adSets, []) : [];
-  for (const a of ads) console.log(`ad ${a.id} "${a.name}": ${Object.values(a.videos).join(', ') || 'no video'} seconds`);
+  for (const a of ads) console.log(`ad ${a.id} "${a.name}": ${Object.values(a.videos).join(', ') || 'no video'} seconds, launched ${a.launched}`);
 
   const contacts = await contactsBetween(SINCE, UNTIL);
   const verdicts = {}; const matches = []; const adOf = new Map(); const byAd = {};

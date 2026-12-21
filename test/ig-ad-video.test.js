@@ -20,48 +20,66 @@ function check(label, fn) {
   })());
 }
 
-const HOUSE = { id: '111', name: "House ad Ron's", videos: { v1: 60.534, v2: 60.534 }, unseen: false };
-const RECAP = { id: '222', name: 'Recap Ad', videos: { v3: 107.9 }, unseen: false };
-const FIRST = { id: '333', name: 'First ad', videos: { v4: 66.133 }, unseen: false };
+const HOUSE = { id: '111', name: "House ad Ron's", launched: '2026-10-02T01:28:36.000Z', videos: { v1: 60.534, v2: 60.534 }, unseen: false };
+const RECAP = { id: '222', name: 'Recap Ad', launched: '2026-10-13T03:17:44.000Z', videos: { v3: 107.9 }, unseen: false };
+const FIRST = { id: '333', name: 'First ad', launched: '2026-10-02T01:52:03.000Z', videos: { v4: 66.133 }, unseen: false };
 const ADS = [HOUSE, RECAP, FIRST];
 
 // ── Which ad has this length ────────────────────────────────────────────────
-check('one ad alone has this length', () => {
-  assert.strictEqual(video.adByLength(60.5, ADS).ad.id, '111');
-  assert.strictEqual(video.adByLength(66.2, ADS).ad.id, '333');
-  assert.strictEqual(video.adByLength(108, ADS).ad.id, '222');
-  assert.deepStrictEqual(video.adByLength(62.5, ADS), { verdict: 'other_video' }, 'two seconds off is another video');
-  assert.deepStrictEqual(video.adByLength(30, ADS), { verdict: 'other_video' });
+const ids = (seconds, ads) => video.adsByLength(seconds, ads).map((a) => a.id);
+check('the ads whose video has this length', () => {
+  assert.deepStrictEqual(ids(60.65, ADS), ['111'], 'the real difference, 0.12 s');
+  assert.deepStrictEqual(ids(66.24, ADS), ['333']);
+  assert.deepStrictEqual(ids(108, ADS), ['222']);
+  for (const s of [61.3, 62.5, 30]) assert.deepStrictEqual(ids(s, ADS), [], `${s} s is another video`);
+  assert.deepStrictEqual(ids(60.65, [...ADS, { ...HOUSE, id: '555' }]), ['111', '555'], 'the same video in two ads');
+  for (const none of [[], null, undefined]) assert.deepStrictEqual(ids(60.5, none), []);
 });
-check('two ads of a similar length: neither is named', () => {
-  const twin = { id: '444', name: 'New ad', videos: { v5: 62.9 }, unseen: false };
-  assert.deepStrictEqual(video.adByLength(60.5, [...ADS, twin]), { verdict: 'ads_alike' }, 'the closest one is not picked');
-  assert.deepStrictEqual(video.adByLength(60.5, [...ADS, { ...HOUSE, id: '555' }]), { verdict: 'ads_alike' }, 'the same video in two ads');
-  assert.strictEqual(video.adByLength(108, [...ADS, twin]).ad.id, '222', 'the others are still named');
-});
-check('an ad whose length is not known: nobody is given an ad', () => {
+check('an ad whose length is not known is never the answer, and does not stop the others', () => {
   const noLength = { id: '444', name: 'New ad', videos: { v5: null }, unseen: false };
-  const unseen = { id: '444', name: 'New ad', videos: {}, unseen: true };
-  const photo = { id: '444', name: 'Photo ad', videos: {}, unseen: false };
-  for (const a of [noLength, unseen]) assert.deepStrictEqual(video.adByLength(60.5, [...ADS, a]), { verdict: 'ad_length_unknown' });
-  assert.deepStrictEqual(video.adsWithoutLength([...ADS, noLength, photo]).map((a) => a.name), ['New ad']);
-  assert.strictEqual(video.adByLength(60.5, [...ADS, photo]).ad.id, '111', 'a photo ad has no video to confuse');
-  for (const none of [[], null, undefined]) assert.deepStrictEqual(video.adByLength(60.5, none), { verdict: 'ad_length_unknown' });
+  const unseen = { id: '445', name: 'Hidden ad', videos: {}, unseen: true };
+  const photo = { id: '446', name: 'Photo ad', videos: {}, unseen: false };
+  assert.deepStrictEqual(ids(60.65, [...ADS, noLength, unseen, photo]), ['111']);
+  assert.deepStrictEqual(ids(0.2, [noLength]), []);
+  assert.deepStrictEqual(video.adsWithoutLength([...ADS, noLength, unseen, photo]).map((a) => a.name), ['New ad', 'Hidden ad']);
+});
+
+// ── Two ads fit: the closest in time to the reply (Ron, 2026-12-21) ─────────
+const REPLY = Date.parse('2026-11-05T15:00:00Z');
+const pick = (...found) => { const a = video.closestAd(found.map(([ad, sec]) => ({ ad, at: REPLY + sec * 1000 })), REPLY); return a && a.id; };
+check('two videos in the chat: the one closest to the reply, before or after it', () => {
+  assert.strictEqual(pick([HOUSE, -300], [RECAP, 5]), '222');
+  assert.strictEqual(pick([RECAP, 5], [HOUSE, -300]), '222', 'the order does not matter');
+  assert.strictEqual(pick([HOUSE, -5], [RECAP, 300]), '111', 'closest, not last');
+  assert.strictEqual(pick([RECAP, 60], [HOUSE, 60]), '222', 'same moment: launched closest to the reply');
+  assert.strictEqual(pick(), null);
+});
+check('the same video in two ads: already running, then launched closest to the reply', () => {
+  const twin = (id, launched) => ({ ...HOUSE, id, launched });
+  const [old, recent, later] = [twin('901', '2026-09-01T00:00:00.000Z'), twin('902', '2026-11-01T00:00:00.000Z'), twin('900', '2026-11-05T15:00:01.000Z')];
+  assert.strictEqual(pick([old, 1], [recent, 1], [later, 1]), '902');
+  assert.strictEqual(pick([later, 1], [recent, 1], [old, 1]), '902');
+  assert.strictEqual(pick([later, 1], [old, 1]), '901', 'one launched a second after the reply does not count');
+  assert.strictEqual(pick([old, 1], [twin('950', null), 1]), '901', 'a launch we do not know loses');
+  assert.strictEqual(pick([twin('9', recent.launched), 1], [twin('10', recent.launched), 1]), '10', 'launched together: the newer one');
+  assert.strictEqual(pick([twin('10', recent.launched), 1], [twin('9', recent.launched), 1]), '10');
 });
 
 // ── Reading the ads from Meta ───────────────────────────────────────────────
-const set = (...ads) => ({ destination_type: 'INSTAGRAM_DIRECT', ads: { data: ads } });
+const set = (...ads) => ({ destination_type: 'INSTAGRAM_DIRECT', start_time: '2026-10-12T20:17:43-0700', ads: { data: ads } });
+const START = '2026-10-13T03:17:43.000Z';
 check('ads: every video of the creative, only Instagram DM ads', () => {
   const sets = [
-    set({ id: 1, name: ' A ', creative: { video_id: 'v1', object_story_spec: { video_data: { video_id: 'v2', image_hash: 'x' } } } },
-      { id: 2, name: 'B', creative: { image_hash: 'h' } }, { id: 3, name: 'C', creative: { id: '9' } }, { id: 4, name: 'D' }),
+    set({ id: 1, name: ' A ', created_time: '2026-10-12T20:18:00-0700', creative: { video_id: 'v1', object_story_spec: { video_data: { video_id: 'v2', image_hash: 'x' } } } },
+      { id: 2, name: 'B', created_time: '2026-10-01T00:00:00-0700', creative: { image_hash: 'h' } }, { id: 3, name: 'C', creative: { id: '9' } }, { id: 4, name: 'D' }),
     { destination_type: 'WHATSAPP', ads: { data: [{ id: 5, name: 'E', creative: { video_id: 'v9' } }] } },
     { destination_type: 'INSTAGRAM_DIRECT' },
   ];
   assert.deepStrictEqual(video.adsFromAdSets(sets), [
-    { id: '1', name: 'A', videoIds: ['v1', 'v2'] }, { id: '2', name: 'B', videoIds: [] },
-    { id: '3', name: 'C', videoIds: null }, { id: '4', name: 'D', videoIds: null },
+    { id: '1', name: 'A', launched: '2026-10-13T03:18:00.000Z', videoIds: ['v1', 'v2'] }, { id: '2', name: 'B', launched: START, videoIds: [] },
+    { id: '3', name: 'C', launched: START, videoIds: null }, { id: '4', name: 'D', launched: START, videoIds: null },
   ]);
+  assert.strictEqual(video.adsFromAdSets([{ ...sets[0], start_time: undefined }])[2].launched, null);
 });
 check('lengths: asked once, a missing one is asked again, an old ad stays', async () => {
   const asked = [];
@@ -69,13 +87,13 @@ check('lengths: asked once, a missing one is asked again, an old ad stays', asyn
   const sets = [set({ id: 1, name: 'A', creative: { video_id: 'a1' } }, { id: 2, name: 'B', creative: { video_id: 'b1' } })];
   const old = [{ id: '9', name: 'Archived', videos: { z: 20 }, unseen: false }];
   const one = await video.readAdVideos({ meta: meta({ '/a1': 60.5 }) }, sets, old);
-  assert.deepStrictEqual(one, [old[0], { id: '1', name: 'A', videos: { a1: 60.5 }, unseen: false }, { id: '2', name: 'B', videos: { b1: null }, unseen: false }]);
+  assert.deepStrictEqual(one, [old[0], { id: '1', name: 'A', launched: START, videos: { a1: 60.5 }, unseen: false }, { id: '2', name: 'B', launched: START, videos: { b1: null }, unseen: false }]);
   assert.deepStrictEqual(asked.splice(0), ['/a1', '/b1']);
   const saved = video.parseAds(JSON.parse(JSON.stringify(one)));
   const edited = [set({ id: 1, name: 'A2', creative: { video_id: 'a2' } }, { id: 2, name: 'B', creative: { video_id: 'b1' } })];
   const two = await video.readAdVideos({ meta: meta({ '/a2': 45, '/b1': 90 }) }, edited, saved);
   assert.deepStrictEqual(asked, ['/a2', '/b1']);
-  assert.deepStrictEqual(two.slice(1), [{ id: '1', name: 'A2', videos: { a1: 60.5, a2: 45 }, unseen: false }, { id: '2', name: 'B', videos: { b1: 90 }, unseen: false }]);
+  assert.deepStrictEqual(two.slice(1), [{ id: '1', name: 'A2', launched: START, videos: { a1: 60.5, a2: 45 }, unseen: false }, { id: '2', name: 'B', launched: START, videos: { b1: 90 }, unseen: false }]);
 });
 check('a setting written before this, or broken, gives no ads', () => {
   for (const bad of [undefined, null, 'x', {}, [null], [{ id: 'x', name: 'A', videos: {} }], [{ id: '1', name: 'A' }]]) assert.deepStrictEqual(video.parseAds(bad), []);
@@ -153,12 +171,25 @@ check('no ad when the chat does not say one', async () => {
   assert.strictEqual(await v([msg('1', 0, BUTTON, `${S}photo.jpg`)]), 'no_video');
   assert.strictEqual(await v([msg('1', 0, BUTTON, `${S}cat.mp4`)]), 'other_video');
   assert.strictEqual(await v([msg('1', 0, BUTTON, `${S}gone.mp4`)]), 'video_not_read');
-  assert.strictEqual(await v([msg('1', 0, BUTTON, `${S}house.mp4`, `${S}recap.mp4`)]), 'ads_alike', 'two ads in one opening');
   assert.strictEqual(await v([msg('1', 0, BUTTON), msg('2', 11, '', `${S}house.mp4`)]), 'no_video', 'eleven minutes later');
   assert.strictEqual(await v([msg('1', 0, BUTTON), msg('2', 1, 'a'), msg('3', 2, 'b'), msg('4', 3, '', `${S}house.mp4`)]), 'no_video', 'fourth message');
   assert.strictEqual(await v([msg('1', 0, BUTTON, 'https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=1')]), 'no_video', 'a reel they shared');
-  assert.strictEqual(await v([msg('1', 0, BUTTON, `${S}house.mp4`)], { ads: [...ADS, { ...HOUSE, id: '9' }] }), 'ads_alike');
-  assert.strictEqual(await v([msg('1', 0, BUTTON, `${S}house.mp4`)], { ads: [] }), 'ad_length_unknown');
+  assert.strictEqual(await v([msg('1', 0, BUTTON, `${S}house.mp4`)], { ads: [] }), 'other_video');
+  assert.strictEqual(await v([msg('1', 0, BUTTON, `${S}cat.mp4`)], { ads: [...ADS, { id: '9', name: 'New ad', videos: { v: null }, unseen: false }] }), 'ad_length_unknown');
+});
+check('two ads in one opening: measured from the button text, not from the first message', async () => {
+  const two = [msg('1', 0, '', `${S}house.mp4`), msg('2', 5, BUTTON), msg('3', 6, '', `${S}recap.mp4`)];
+  assert.strictEqual((await run(two)).ad.id, '222');
+  assert.strictEqual((await run([msg('1', 0, '', `${S}recap.mp4`), msg('2', 1, BUTTON), msg('3', 6, '', `${S}house.mp4`)])).ad.id, '222');
+  assert.strictEqual((await run([msg('1', 0, BUTTON, `${S}house.mp4`, `${S}recap.mp4`)])).ad.id, '222', 'same message: launched closest to the reply');
+  const twin = { ...HOUSE, id: '9', name: 'House again', launched: '2026-11-04T00:00:00.000Z' };
+  assert.strictEqual((await run([msg('1', 0, BUTTON, `${S}house.mp4`)], { ads: [twin, ...ADS] })).ad.id, '9');
+  assert.strictEqual((await run([msg('1', 0, BUTTON, `${S}house.mp4`)], { ads: [{ ...twin, launched: '2026-11-06T00:00:00.000Z' }, ...ADS] })).ad.id, '111');
+});
+check('the launch dates are asked to Meta', async () => {
+  let fields;
+  await text.fetchAdSets({ adAccountId: 'act_1', meta: async (p, q) => { fields = q.fields; return { data: [] }; } });
+  assert.ok(/^destination_type,start_time,ads\.limit\(100\)\{id,name,created_time,creative\{/.test(fields), fields);
 });
 check('only "not known which" is replaced', async () => {
   const opening = [msg('1', 0, BUTTON, `${S}house.mp4`)];
