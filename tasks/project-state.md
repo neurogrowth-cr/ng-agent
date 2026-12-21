@@ -1896,3 +1896,16 @@ Ron's decision ("Sí, constrúyela", 2026-12-20), building ruling 9 of the conve
 - **Not verified.** A real transcription through OpenAI, for lack of a working key. The shape of Whisper's `verbose_json` answer comes from the SDK types, not from a call.
 - **Deploy.** Railway `56a25fad` SUCCESS on `02d0891`, 2026-12-20 12:47 CR. Boot clean, guardian cron registered. The 13:00 run on the new code ended `ok` with 0 failures (62 leads read, 25 classified, 1 signal card). No voice note was waiting in it, so the run log has no `voice` entry yet and the key on Railway is still untested. The one warning in the log (`guardian close: thread read failed ... 400`) was already there before this change: 41 times in the previous deployment's log.
 - **Open.** Ron: a working key in `OPENAI_API_KEY` on Railway. Then: transcribe real notes with it, compare with the 109 local transcripts of step 0, and watch the first cards. Still not built: the price range by chat (the other half of build order 1).
+
+## 2026-12-20: Max fills the loss reason from REVI, in dry run (#671)
+
+Ron asked to fill the empty loss reason from REVI: no lost or disqualified outcome since August had one, so the dash's "Top loss reason" read Unknown.
+
+- **Job.** `runLostReasonFill`, hardcoded cron `0 16 * * *` CR, in the liveness map. Logic in `lib/lostReasonFill.js`; `index.js` only wires clients, the model call, the marker and the write.
+- **What it does.** Lost and disqualified outcomes with no `lost_reason`, last 14 days. The prospect's newest REVI scored call not after the outcome (by email, else by GHL appointment id on `revi.call_ledger`). The light model picks one value of the dash picklist (without `no_response` and `ghosted`) or "unclear". Scores and coaching critique never enter the prompt.
+- **Write.** Portal RPC `ng_fill_outcome_lost_reason` (dash #797) through `portalWriterPg`. It only fills an empty reason and keeps an objection already set.
+- **Memory.** `agent_knowledge` key `lost-reason:<appointment id>` for filled, already filled and unclear. No REVI call: not marked, retried while inside the lookback. A failed model answer or write: not marked.
+- **Switches.** `LOST_REASON_FILL_MODE=live` arms it (off by default). `LOST_REASON_FILL_LOOKBACK_DAYS` for a backfill, `LOST_REASON_FILL_MAX_PER_RUN` (40).
+- **Dry run, real data, 150 days.** 63 without a reason: 28 would be filled, 5 unclear, 30 with no REVI call. `node scripts/lost-reason-fill-dry.js --days 150`.
+- **Tests.** `test/lost-reason-fill.test.js`, 17.
+- **Open.** Ron: apply the dash migration, then set `LOST_REASON_FILL_MODE=live` on Railway (and the 150-day lookback for the first run only). Then check the first live summary line against the portal rows. Recipe: `~/automations/ops/recipes/lost-reason-fill.md`.
