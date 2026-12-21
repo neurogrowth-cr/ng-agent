@@ -1917,3 +1917,13 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Dry run, real data, 150 days.** 63 without a reason: 28 would be filled, 5 unclear, 30 with no REVI call. `node scripts/lost-reason-fill-dry.js --days 150`.
 - **Tests.** `test/lost-reason-fill.test.js`, 17.
 - **Open.** Ron: apply the dash migration, then set `LOST_REASON_FILL_MODE=live` on Railway (and the 150-day lookback for the first run only). Then check the first live summary line against the portal rows. Recipe: `~/automations/ops/recipes/lost-reason-fill.md`.
+
+## 2026-12-20: Max's OpenAI key is a reference to Kai's (Railway, no code)
+
+- **Decision.** Ron, 2026-12-20 ("can we use the same as KAIs?", "Sí, póngala"). Strategy #265. It closes the "Open" line of the voice notes entry of the same day (#669).
+- **What changed.** `OPENAI_API_KEY` on ng-pm-MAX is the Railway reference `${{ng-automation-KAI.OPENAI_API_KEY}}`, set with the Railway CLI at 20:07 CR. No key value was typed or shown. The value Max held before, rejected with 401, is gone.
+- **What it implies.** One key for Kai and Max: their spend shows together in OpenAI, rotating Kai's key rotates Max's, revoking it stops both.
+- **Verified.** The variable exists on Kai's service and is not empty. Max's resolves to the same value as Kai's (compared inside a script that prints only yes or no). Railway `82acd5de` SUCCESS with a clean boot. The 20:15 guardian run ended `ok` with 0 failures (61 leads read, 24 classified).
+- **Not verified.** That OpenAI accepts the key for `whisper-1`. Kai calls `gpt-4o-mini-transcribe`, and a restricted key can allow one model and not the other. No voice note has arrived since the change, so no run log carries a `voice` entry yet. Fastest check: a voice note to Max in Slack, which goes through the same `transcribeAudio()`.
+- **Side effect.** The variable change restarted Max at 20:07:38 CR, nine minutes into #668's one-time VoC catch-up, and cut its second pass: 32 calls stored, claim left at `started`. The boot after #672 (deploy 20:13:42 CR) fell past the 15 minute stale rule and finished it: 36 calls, claim `done` at 20:15:20 CR. Lesson appended to `tasks/lessons.md`.
+- **Open.** The first real audio through OpenAI (a Slack voice note or a lead's), then compare with the 109 local transcripts of step 0 and watch the first cards. The price range by chat is still not built.
