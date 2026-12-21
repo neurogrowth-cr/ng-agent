@@ -27012,6 +27012,7 @@ async function resolveBotIdentity() {
   attachSocketWatchdog();
   await loadAndRegisterDynamicCrons();
   runOutcomeCardsOnceIfRequested().catch(err => console.error('Outcome cards run-once failed:', err.message));
+  runLostReasonFillOnceIfRequested().catch(err => console.error('Lost reason run-once failed:', err.message));
   runCallFieldsBackfillOnceIfRequested().catch(err => console.error('Call fields backfill failed:', err.message));
   runVocExtractionOnceIfRequested().catch(err => console.error('VoC run-once failed:', err.message));
   // Static infrastructure crons (not stored in DB)
@@ -27409,6 +27410,21 @@ async function runLostReasonFill(_correlationId) {
   }, { dryRun, lookbackDays, maxPerRun });
   console.log(lostReasonFill.summaryLine(tally, dryRun));
   return tally;
+}
+
+// One-shot run at boot, for the first backfill or a check that should not wait
+// for 4 PM: LOST_REASON_FILL_RUN_ONCE="<any new token>". Same claim as the
+// other run-once jobs (claimRunOnce), so a redeploy does not repeat it. It
+// honours LOST_REASON_FILL_MODE and the lookback like the daily run.
+async function runLostReasonFillOnceIfRequested() {
+  const token = String(process.env.LOST_REASON_FILL_RUN_ONCE || '').trim();
+  if (!token) return;
+  const key = `lost-reason-run-once:${token}`;
+  if (!await claimRunOnce('Lost reason run-once', key, 'lost-reason-run-once')) return;
+  console.log(`Lost reason run-once: running now (token "${token}").`);
+  await runLostReasonFill(newCorrelationId());
+  await upsertKnowledge('process', key, `done|${new Date().toISOString()}`, 'lost-reason-run-once');
+  console.log('Lost reason run-once: done.');
 }
 
 function callFieldsAllowed(userId, meta) {
