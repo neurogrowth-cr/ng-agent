@@ -4,6 +4,7 @@ const leadVolume = require('./lib/leadVolume');
 const leadPostHeal = require('./lib/leadPostHeal');
 const firstTouchAdLib = require('./lib/firstTouchAd');
 const igAdText = require('./lib/igAdText');
+const igAdVideo = require('./lib/igAdVideo');
 const adAttribution = require('./lib/adAttribution');
 const outcomeList = require('./lib/outcomeList');
 const hotReplies = require('./lib/hotReplies');
@@ -14841,11 +14842,14 @@ async function getLeadAdSourceTool(input = {}) {
       if (!c) continue;
       const name = [c.firstName, c.lastName].filter(Boolean).join(' ') || c.contactName || cid;
       const ad = firstTouchAdLib.firstTouchAd(c);
+      const fromVideo = igAdText.igAdFromVideo(c);
       const a = c.attributionSource || {};
       const first = c.dateAdded ? c.dateAdded.slice(0, 10) : 'unknown date';
       const tags = (c.tags || []).map(t => String(t).toLowerCase());
       const stage = status || (tags.includes('won-deal') ? 'won' : tags.includes('call-showed') ? 'call held' : tags.includes('call-booked') ? 'call booked' : 'lead');
-      const src = igAdText.isUnknownIgAd(c)
+      const src = fromVideo
+        ? `ad *${fromVideo.adName}* (deduced: the chat opened with the ad's button text and its video; GHL did not record the ad)`
+        : igAdText.isUnknownIgAd(c)
         ? 'an Instagram ad, which one is not known (the chat opened with the ad\'s button text, GHL did not record the ad)'
         : ad
         ? `ad *${ad.adName || `ad ${ad.adId}`}*${ad.campaign ? ` · campaign ${ad.campaign}` : ''}${ad.adSet ? ` · ad set ${ad.adSet}` : ''} (${a.medium || 'meta'})`
@@ -16953,7 +16957,9 @@ async function stampFirstTouchAd(contactId, ad) {
 // Recognizes, from the button text the chat opens with, the Instagram leads
 // that came from one of our ads and that GHL left without one, and marks the
 // contact: source "Instagram Ads" (only when empty) and "Anuncio de origen"
-// saying the ad is not known (Ron, 2026-12-20). Never writes a guessed ad.
+// saying the ad is not known (Ron, 2026-12-20). When the chat also opens with
+// an ad's own video, the sweep replaces that value with the ad's name, saying
+// it was deduced (lib/igAdVideo.js; Ron, 2026-12-21).
 // Spec: ~/automations/ops/recipes/ig-ad-text.md. Kill switch: IG_AD_TEXT=off.
 const IG_AD_TEXT_ON = process.env.IG_AD_TEXT !== 'off';
 const IG_AD_SWEEP_HOURS = 48;
@@ -16966,14 +16972,21 @@ async function loadIgAdTexts() {
   return igAdText.parseTextsSetting(data?.value);
 }
 
-// Reads the button texts from Meta and adds them to the setting. A Meta failure
-// keeps the texts already known.
+// Reads the button texts and the ads' videos from Meta and adds them to the
+// setting. A Meta failure keeps the texts already known, but gives no ads: a
+// new ad could be missing from the list, so nobody is given an ad from it.
 async function refreshIgAdTexts() {
   const known = await loadIgAdTexts();
   try {
-    const fresh = await igAdText.fetchButtonTexts(adAttributionDeps());
+    const deps = adAttributionDeps();
+    const adSets = await igAdText.fetchAdSets(deps);
+    const fresh = igAdText.buttonTextsFromAdSets(adSets);
     if (!fresh.length) throw new Error('no Instagram DM ad shows a button text');
-    const setting = { texts: igAdText.mergeTexts(known.texts, fresh), readAt: new Date().toISOString() };
+    const setting = {
+      texts: igAdText.mergeTexts(known.texts, fresh),
+      ads: await igAdVideo.readAdVideos(deps, adSets, known.ads),
+      readAt: new Date().toISOString(),
+    };
     const { error } = await supabase.from('agent_knowledge').upsert({
       category: 'process', key: igAdText.TEXTS_KEY, value: JSON.stringify(setting),
       source: 'ig-ad-text', user_id: RON_SLACK_ID, visibility: 'shared', updated_at: setting.readAt,
@@ -16982,7 +16995,7 @@ async function refreshIgAdTexts() {
     return setting;
   } catch (e) {
     console.warn(`ig ad text: button texts not read from Meta (${e.message}), using ${known.texts.length} known`);
-    return known;
+    return { ...known, ads: null };
   }
 }
 
@@ -16999,6 +17012,22 @@ async function markIgAdLead(contact, texts) {
   return 'marked';
 }
 
+// Writes the ad the chat's video points to on a marked contact that still says
+// "not known which". Touches that one field only. Returns the verdict.
+async function nameIgAdLead(contactId, known) {
+  const deps = adAttributionDeps();
+  const contact = await ghlGetContact(contactId);
+  const field = (await ghlLocationCustomFields())
+    .find((f) => String(f.name || '').trim().toLowerCase() === firstTouchAdLib.AD_FIELD_NAME.toLowerCase());
+  const { verdict, ad } = await igAdText.adFromChat(deps, contact, known, field && field.id);
+  if (!ad) return verdict;
+  const value = igAdVideo.deducedFieldValue(ad);
+  await deps.ghl('PUT', `/contacts/${contactId}`, { customFields: [{ id: field.id, field_value: value }] });
+  console.log(`ig ad video: ${contactId} came from "${ad.name}"`);
+  logActivity({ event_type: 'ghl_update', event_source: 'ghl', action: 'ig_ad_video_named', correlation_id: newCorrelationId(), output: { contact_id: contactId, ad_id: ad.id, value } });
+  return verdict;
+}
+
 // Fire-and-forget from the lead webhook: never delays or breaks the card.
 async function markIgAdLeadAtIntake(contact) {
   if (!IG_AD_TEXT_ON) return;
@@ -17008,13 +17037,14 @@ async function markIgAdLeadAtIntake(contact) {
 
 async function runIgAdTextSweep(correlationId, { now = Date.now() } = {}) {
   if (!IG_AD_TEXT_ON) return { skipped: true };
-  const { texts, readAt } = await refreshIgAdTexts();
+  const { texts, ads, readAt } = await refreshIgAdTexts();
   if (!texts.length) throw new Error('no button text known: Meta gave none and the setting is empty, nobody was checked');
   const { data: rows, error } = await supabase.from('lead_posts')
     .select('contact_id, source').eq('channel', 'instagram').is('personal_excluded_at', null)
     .gte('posted_at', new Date(now - IG_AD_SWEEP_HOURS * 60 * 60 * 1000).toISOString()).limit(1000);
   if (error) throw new Error(`lead_posts read: ${error.message}`);
   const verdicts = {};
+  const naming = {}; // marked leads that still said "not known which"
   for (const row of rows || []) {
     let verdict;
     try { verdict = await markIgAdLead(await ghlGetContact(row.contact_id), texts); }
@@ -17025,9 +17055,17 @@ async function runIgAdTextSweep(correlationId, { now = Date.now() } = {}) {
       const { error: upErr } = await supabase.from('lead_posts').update({ source: 'Paid Social' }).eq('contact_id', row.contact_id);
       if (upErr) console.error(`ig ad text: lead_posts source not updated for ${row.contact_id}: ${upErr.message}`);
     }
+    if (ads && (verdict === 'marked' || verdict === 'already_marked')) {
+      let named;
+      try { named = await nameIgAdLead(row.contact_id, { texts, ads }); }
+      catch (e) { named = 'error'; console.error(`ig ad video: ${row.contact_id} failed: ${e.message}`); }
+      if (named !== 'not_waiting') naming[named] = (naming[named] || 0) + 1;
+    }
   }
-  console.log(`ig ad text sweep: ${(rows || []).length} Instagram leads in ${IG_AD_SWEEP_HOURS}h, ${JSON.stringify(verdicts)}`);
-  await logActivity({ event_type: 'audit', event_source: 'cron', action: 'ig_ad_text_sweep', status: verdicts.error || verdicts.no_contact ? 'degraded' : 'ok', output: { leads: (rows || []).length, verdicts, texts: texts.length, texts_read_at: readAt }, correlation_id: correlationId });
+  const noLength = igAdVideo.adsWithoutLength(ads).map((a) => a.name);
+  if (noLength.length) console.warn(`ig ad video: no lead can be given an ad while the video length of these is not known: ${noLength.join(', ')}`);
+  console.log(`ig ad text sweep: ${(rows || []).length} Instagram leads in ${IG_AD_SWEEP_HOURS}h, ${JSON.stringify(verdicts)}, ad by video ${JSON.stringify(naming)}`);
+  await logActivity({ event_type: 'audit', event_source: 'cron', action: 'ig_ad_text_sweep', status: verdicts.error || verdicts.no_contact ? 'degraded' : 'ok', output: { leads: (rows || []).length, verdicts, naming, ads_without_length: noLength, texts: texts.length, texts_read_at: readAt }, correlation_id: correlationId });
   // The work above is done; these make the run show as failed.
   // A failed contact read comes back as no contact, so both count.
   const unread = (verdicts.error || 0) + (verdicts.no_contact || 0);

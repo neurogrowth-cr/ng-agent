@@ -56,17 +56,17 @@ check('an edited ad adds its text and keeps the old one', () => {
   const next = 'Quiero saber cómo funciona';
   assert.deepStrictEqual(lib.mergeTexts([BUTTON], [next, 'buenas podrian darme mas informacion']), [BUTTON, next]);
   const setting = lib.parseTextsSetting(JSON.stringify({ texts: [BUTTON, next], readAt: at(0) }));
-  assert.deepStrictEqual(setting, { texts: [BUTTON, next], readAt: at(0) });
-  for (const bad of [undefined, null, '', 'x', '{}']) assert.deepStrictEqual(lib.parseTextsSetting(bad), { texts: [], readAt: null });
+  assert.deepStrictEqual(setting, { texts: [BUTTON, next], ads: [], readAt: at(0) });
+  for (const bad of [undefined, null, '', 'x', '{}']) assert.deepStrictEqual(lib.parseTextsSetting(bad), { texts: [], ads: [], readAt: null });
 });
-check('fetchButtonTexts reads every page', async () => {
+check('fetchAdSets reads every page', async () => {
   const seen = [];
   const meta = async (p, q) => {
     seen.push(q.after || null);
     return q.after ? { data: [{ destination_type: 'INSTAGRAM_DIRECT', ads: { data: [{ creative: creative(BUTTON) }] } }] }
       : { data: [], paging: { next: 'x', cursors: { after: 'c1' } } };
   };
-  assert.deepStrictEqual(await lib.fetchButtonTexts({ meta, adAccountId: 'act_1' }), [BUTTON]);
+  assert.deepStrictEqual(lib.buttonTextsFromAdSets(await lib.fetchAdSets({ meta, adAccountId: 'act_1' })), [BUTTON]);
   assert.deepStrictEqual(seen, [null, 'c1']);
 });
 
