@@ -15600,6 +15600,12 @@ cron.schedule('0 15 * * *',   wrapCronJob('runAppointmentStatusSync', async (c) 
 // Ships in dry-run: REVI_NOTES_MODE=live arms it (also the kill switch).
 cron.schedule('0 14 * * *',   wrapCronJob('runReviProspectNotesSync', async (c) => { await runReviProspectNotesSync(c); }), { timezone: 'America/Costa_Rica' });
 
+// Loss reason from REVI: 4 PM CR daily, after the 3 PM status sweep. Fills
+// lost_reason on lost and disqualified outcomes that have none, from REVI's
+// read of the call. Ships in dry-run: LOST_REASON_FILL_MODE=live arms it (also
+// the kill switch).
+cron.schedule('0 16 * * *',   wrapCronJob('runLostReasonFill', async (c) => { await runLostReasonFill(c); }), { timezone: 'America/Costa_Rica' });
+
 // Won-deal handoff notes — 9 AM + 5 PM CR daily. Condenses the REVI read of a
 // won closing call into a Spanish executive summary for fulfillment onboarding
 // and lands it in the portal CRM via the ng_apply_won_handoff_note RPC
@@ -26574,6 +26580,7 @@ const STATIC_CRON_SCHEDULES = {
   runProvisioningLagCheck:      '30 8 * * 1',
   runReviCrossChecks:           '30 6 * * 2-6',
   runReviProspectNotesSync:     '0 14 * * *',
+  runLostReasonFill:            '0 16 * * *',
   runSalesCallPrep:             '0 * * * 1-5',
   runSalesStandup:              '0 9 * * 1-5',
   runStaleLeadDailySweep:       '0 18 * * *',
@@ -27349,6 +27356,59 @@ async function autofillCallFieldsFromRevi({ appointmentId, prospectName }) {
     });
   } catch (e) { words = { ok: false, reason: e.message }; }
   return { ok: true, fields: parsed.fields, evidence: parsed.evidence, out, words };
+}
+
+// ─── LOSS REASON FROM REVI (Ron, 2026-12-20) ─────────────────────────────────
+// lost_reason was blank on every lost and disqualified outcome, so the dash's
+// "Top loss reason" read Unknown. Once a day Max classifies REVI's read of the
+// call into the dash picklist and fills the blank ones through the portal RPC
+// ng_fill_outcome_lost_reason, which never replaces a value. Logic and tests:
+// lib/lostReasonFill.js. LOST_REASON_FILL_MODE=live arms the write;
+// LOST_REASON_FILL_LOOKBACK_DAYS widens a run into a backfill.
+const lostReasonFill = require('./lib/lostReasonFill');
+
+async function writeLostReasonToPortal({ appointmentId, lostReason, objection }) {
+  if (!portalWriterPg) return { ok: false, message: 'PORTAL_WRITER_DATABASE_URL is not set' };
+  try {
+    const { rows } = await portalWriterPg.query(
+      'SELECT ng_fill_outcome_lost_reason($1::uuid, $2::text, $3::text) AS filled',
+      [appointmentId, lostReason, objection || null],
+    );
+    return { ok: true, filled: rows[0]?.filled === true };
+  } catch (e) {
+    return { ok: false, message: e.message };
+  }
+}
+
+async function runLostReasonFill(_correlationId) {
+  const dryRun = process.env.LOST_REASON_FILL_MODE !== 'live';
+  const lookbackDays = Math.max(1, Number(process.env.LOST_REASON_FILL_LOOKBACK_DAYS) || lostReasonFill.DEFAULT_LOOKBACK_DAYS);
+  const maxPerRun = Math.max(1, Number(process.env.LOST_REASON_FILL_MAX_PER_RUN) || lostReasonFill.DEFAULT_MAX_PER_RUN);
+  const { tally } = await lostReasonFill.run({
+    portal: portalSupabase,
+    revi: reviSupabase,
+    classify: async (prompt) => {
+      const tLlm = Date.now();
+      const response = await anthropic.messages.create({
+        model: MODEL_LIGHT,
+        thinking: THINKING_OFF,
+        max_tokens: 300,
+        messages: [{ role: 'user', content: prompt }],
+      });
+      logLlmFromAnthropicResponse(response, Date.now() - tLlm, null, 'lost_reason_fill');
+      return response.content?.[0]?.text;
+    },
+    hasMarker: async (key) => {
+      const { data, error } = await supabase.from('agent_knowledge').select('key').eq('key', key).limit(1);
+      if (error) throw new Error('agent_knowledge read failed: ' + error.message);
+      return Boolean(data && data.length);
+    },
+    saveMarker: async (key, value) => { await upsertKnowledge('process', key, JSON.stringify(value), 'lost-reason-fill'); },
+    write: writeLostReasonToPortal,
+    log: (line) => console.log(line),
+  }, { dryRun, lookbackDays, maxPerRun });
+  console.log(lostReasonFill.summaryLine(tally, dryRun));
+  return tally;
 }
 
 function callFieldsAllowed(userId, meta) {
