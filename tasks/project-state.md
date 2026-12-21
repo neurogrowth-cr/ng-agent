@@ -1896,3 +1896,11 @@ Ron's decision ("Sí, constrúyela", 2026-12-20), building ruling 9 of the conve
 - **Not verified.** A real transcription through OpenAI, for lack of a working key. The shape of Whisper's `verbose_json` answer comes from the SDK types, not from a call.
 - **Deploy.** Railway `56a25fad` SUCCESS on `02d0891`, 2026-12-20 12:47 CR. Boot clean, guardian cron registered. The 13:00 run on the new code ended `ok` with 0 failures (62 leads read, 25 classified, 1 signal card). No voice note was waiting in it, so the run log has no `voice` entry yet and the key on Railway is still untested. The one warning in the log (`guardian close: thread read failed ... 400`) was already there before this change: 41 times in the previous deployment's log.
 - **Open.** Ron: a working key in `OPENAI_API_KEY` on Railway. Then: transcribe real notes with it, compare with the 109 local transcripts of step 0, and watch the first cards. Still not built: the price range by chat (the other half of build order 1).
+
+## 2026-12-20: one-shot VoC catch-up (#668) and the backlog run
+
+- `VOC_EXTRACT_RUN_ONCE="<new token>"` on ng-pm-MAX runs `runVocExtraction` on boot (`runVocExtractionOnceIfRequested`, same claim as the other run-once jobs), repeating while a pass comes back full and stored something, 4 passes at most. `runVocExtraction` now returns its counts.
+- Run of 2026-12-20 19:58 CR (token `2026-12-20-backlog`): pass 1 stored 20 of 20, pass 2 stored 12 before an unrelated redeploy of the same commit at 20:07 CR ended the process. 32 new `marketing_voc` rows: Ron 23 (calls 2026-11-06 to 2026-12-18, his first ever in the table), Jose's company address 9 (3 titled "Impromptu Google Meet Meeting", in through the `revi.call_ledger` rule).
+- This proves #645 live: the team key lists Ron by `recorded_by[]`, Jose's personal key lists his own account, and the ledger rule works.
+- Left for the Monday cron: 4 of Jose's "Impromptu" sales calls (2 on the company address, 2 on the gmail one).
+- The token's claim stayed at `started`; the next boot 15 minutes or more later retries it, which only picks up what is still missing.
