@@ -1927,3 +1927,9 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Not verified.** That OpenAI accepts the key for `whisper-1`. Kai calls `gpt-4o-mini-transcribe`, and a restricted key can allow one model and not the other. No voice note has arrived since the change, so no run log carries a `voice` entry yet. Fastest check: a voice note to Max in Slack, which goes through the same `transcribeAudio()`.
 - **Side effect.** The variable change restarted Max at 20:07:38 CR, nine minutes into #668's one-time VoC catch-up, and cut its second pass: 32 calls stored, claim left at `started`. The boot after #672 (deploy 20:13:42 CR) fell past the 15 minute stale rule and finished it: 36 calls, claim `done` at 20:15:20 CR. Lesson appended to `tasks/lessons.md`.
 - **Open.** The first real audio through OpenAI (a Slack voice note or a lead's), then compare with the 109 local transcripts of step 0 and watch the first cards. The price range by chat is still not built.
+
+## 2026-12-20: Max transcribes with Kai's key (checked with a Slack voice note)
+
+- **Verified.** 20:45 CR: Ron sent Max a voice note in Slack and the production log shows `Audio transcribed (audio_message.m4a)` followed by the text. OpenAI accepts Kai's key for `whisper-1`, which the key entry of the same day (#675) left open.
+- **Still not verified.** A lead's voice note through the guardian: the download from GHL storage and Whisper's `verbose_json` answer, which `transcriptVerdict` reads. The Slack path asks Whisper for plain text only. The first one shows as a `voice` entry in the guardian run log and as a transcript in the card thread.
+- **Open.** Look at the `voice` counts of the first days (transcribed, refused, failed) to see whether the checks refuse too much. The comparison with the 109 local transcripts of step 0 needs a working key on Ron's computer: the local copy is still the rejected one.
