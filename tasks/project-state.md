@@ -1967,3 +1967,12 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Verified.** All 34 published GHL workflows read before writing: none starts on a change of source or of that field. After writing, 186 of 186 read back marked and no message in or out of any of them. First live sweep 21:25 CR: 12 leads, 4 with their ad, 5 already marked, 3 other openings.
 - **Not verified.** The first new lead marked by Max on his own. Whether the Instagram profile offers the same button to people who did not come from an ad (Meta refused the read, 401). One active ad ("Testimonial Recap Ad") shows no button text, so its unrecorded leads stay unmarked.
 - **Not changed.** `lead_posts` rows older than 48 h keep "Social media", so past weekly lead counts by source stay as they were.
+
+## 2026-12-21: "Replies not reaching Kai" no longer fires on a reply from while Kai was off (#684, merge 3298343)
+
+- **Why.** 10:00 CR alert on 2026-12-21 for one client, 1 reply. It was a reaction that arrived at 04:23 CR while that client's Kai was off: the test drive ended on 2026-12-18 and the plan had no Kai. Kai skipped it on purpose (sender guard, `owner_workspace_unavailable`, nothing queued). At 09:43 CR the client's plan became the license with Kai and the dash switched the workspace back on. `SQL.missedReplies` joins on `prosp_reply_agent_enabled` as it is now, so the reply read as lost.
+- **What changed.** `lib/kaiHealth.js`, `SQL.missedReplies`: a reply from before `workspaces.updated_at` is not judged. The dash writes `updated_at` on every automatic switch of the flag (test drive end and start, plan end and start, revoke).
+- **Verified.** Portal, the alert's window: 1 row before, 0 after. Portal, 30 days: the rule drops six rows, all replies from an off period on two clients, and no other row exists. `test/kai-health-watch.test.js` green, one new check.
+- **Cost.** After any change to a workspace row, that client's replies from before the change are not judged. 7 of 59 Kai workspaces changed in the 7 days to 2026-12-21.
+- **Not covered.** The admin form's own toggle (dash `PATCH /api/admin/reply-agent/workspaces/[id]`) does not write `updated_at` and the table has no trigger, so a hand switch-on within 6 hours of such a reply can still alert.
+- **Not changed.** Replies that arrive while a client's Kai is off stay in the dashboard inbox and get no draft when Kai comes back: the thread watch only reads leads Kai already has a row for. For this client that is five replies from 2026-12-18 to 12-19, one of them answered since.
