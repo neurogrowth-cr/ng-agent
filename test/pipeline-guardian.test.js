@@ -150,7 +150,11 @@ check('approved booking link passes', v(`Aquí puede agendar: ${pg.APPROVED_URLS
 check('approved guide link passes', v(`Le dejo la guía: ${pg.APPROVED_URLS.guide}`).ok, true);
 check('price with $ fails', v('Cuesta $5,000 al mes.').problems.includes('mentions a price'), true);
 check('price with USD fails', v('Son 5000 USD por el sistema.').problems.includes('mentions a price'), true);
-check('the FAQ floor without a currency sign passes', v('Funciona para servicios de 1,500 dólares en adelante.').ok, true);
+// Ron, 2026-12-18: no minimum ticket is told to a prospect. The floor passed
+// until the default FAQ stopped stating it; an amount now passes only if the
+// FAQ in force states it.
+check('the old 1,500 floor is a price now', v('Funciona para servicios de 1,500 dólares en adelante.').problems, ['mentions a price']);
+check('an amount the FAQ in force states passes', pg.validateDraft('Funciona para servicios de 1,500 dólares en adelante.', { faq: 'Califica desde 1,500 dólares por cliente.' }).ok, true);
 check('4 paragraphs fail', v('Uno.\n\nDos.\n\nTres.\n\nCuatro.').problems.includes('4 paragraphs'), true);
 check('over 700 chars fails', v('a'.repeat(701)).problems[0].startsWith('too long'), true);
 check('empty fails', v('').ok, false);
@@ -642,6 +646,97 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   const cw = SRC2.indexOf("if (openConvos.has(c.id)) { skip('card_waiting'); return; }");
   // `let` since 2026-12-20: a transcribed voice note replaces the thread read here.
   check('index: card_waiting still checked before reading', cw > 0 && cw < SRC2.indexOf('let messages = await guardianExpandEmail(await guardianMessages(c));'), true);
+}
+
+// Price by chat (Ron, 2026-12-18): a lead who asks the price gets the range by
+// level of accompaniment and the conversation goes on. The switch is the FAQ in
+// force: Max answers only when it carries the approved range.
+{
+  const OLD_FAQ = '**Cuánto cuesta?**\nLa inversión la vemos en la llamada con sus números.\nCalifica desde 1,500 dólares por cliente.\nUn cliente cobró 71,000 dólares en 42 días.';
+  const NEW_FAQ = `**Cuánto cuesta?**\nDepende del nivel de acompañamiento que necesite. Para darle una idea, va ${pg.PRICE_RANGE}.\nUn cliente cobró 71,000 dólares en 42 días.`;
+  const ANSWER = 'Depende del nivel de acompañamiento que necesite. Para darle una idea, va de 3,000 a 7,500 dólares; el monto exacto lo vemos en la llamada con su caso. Pregunta, su negocio es de coaching o servicios?';
+
+  // the switch
+  check('price: the default FAQ carries the range', pg.priceByChat(pg.DEFAULT_FAQ), true);
+  check('price: a FAQ without the range is off', pg.priceByChat(OLD_FAQ), false);
+  check('price: a FAQ with the range is on', pg.priceByChat(NEW_FAQ), true);
+  check('price: an empty FAQ is off', [pg.priceByChat(''), pg.priceByChat(null)], [false, false]);
+  check('price: the range is read with or without separators', ['de 3000 a 7500 dolares', 'de 3.000 a 7.500 dólares', 'De 3,000 a 7,500 Dólares'].map((t) => pg.PRICE_RANGE_RE.test(t)), [true, true, true]);
+  check('price: another range is not the approved one', ['de 3,000 a 7,000 dólares', 'de 2,000 a 7,500 dólares', 'entre 3,000 y 7,500 dólares'].map((t) => pg.PRICE_RANGE_RE.test(t)), [false, false, false]);
+  check('price: the default FAQ no longer states a floor or companies only', /1,?500|otras empresas/.test(pg.DEFAULT_FAQ), false);
+
+  // the decision
+  const ask = analysisFor([outMsg(2 * H, 'Hola, cómo le va?'), inMsg(30 * MIN, 'Hola, cuánto cuesta?')]);
+  const on = { priceQuestion: true, priceInFaq: true };
+  const pdec = (over) => pg.decideAction({ ...base, analysis: ask, ...over });
+  check('price: hot price question → reply with the price flag', [pdec({ intent: 'question', verdict: 'hot', signals: on }).kind, pdec({ intent: 'question', verdict: 'hot', signals: on }).step, pdec({ intent: 'question', verdict: 'hot', signals: on }).price], ['reply', 'reply', true]);
+  check('price: FAQ without the range → still the setter, as before', kindStep(pdec({ intent: 'question', verdict: 'hot', signals: { priceQuestion: true, priceInFaq: false } })), ['signal', 'signal', 'hot', 'whatsapp']);
+  check('price: FAQ without the range, normal verdict → outside the FAQ', pdec({ intent: 'question', signals: { priceQuestion: true, priceInFaq: false } }).reason, 'outside_faq');
+  check('price: no price question → the range is never unlocked', [pdec({ intent: 'question', verdict: 'hot', signals: { priceQuestion: false, priceInFaq: true } }).reason, 'price' in pdec({ intent: 'question', signals: { faqCovered: true, priceInFaq: true } })], ['hot', false]);
+  check('price: a missing flag (verdict cached before this rule) is not a price question', pdec({ intent: 'question', verdict: 'hot', signals: { priceInFaq: true } }).reason, 'hot');
+  check('price: interested and asks the price → reply, not a hot signal', [pdec({ intent: 'interested', verdict: 'hot', signals: on }).kind, pdec({ intent: 'interested', verdict: 'hot', signals: on }).price], ['reply', true]);
+  check('price: normal-verdict price question outside the FAQ → reply', pdec({ intent: 'question', signals: { ...on, faqCovered: false } }).kind, 'reply');
+  check('price: unplaced intent with a price question → reply step, not clarify', [pdec({ intent: 'unclear', signals: on }).step, pdec({ intent: 'unclear', signals: on }).price], ['reply', true]);
+  check('price: unclear with no price question is still clarify', [pdec({ intent: 'unclear', signals: { priceInFaq: true } }).step, 'price' in pdec({ intent: 'unclear', signals: { priceInFaq: true } })], ['clarify', false]);
+  check('price: a budget objection still goes to the setter, suggestion may carry the range', [pdec({ intent: 'objection_budget', signals: on }).kind, pdec({ intent: 'objection_budget', signals: on }).reason, pdec({ intent: 'objection_budget', signals: on }).price], ['signal', 'objection', true]);
+  check('price: a call request still beats a price question', pdec({ intent: 'question', signals: { ...on, callRequest: true } }).reason, 'call_request');
+  check('price: a stop still beats a price question', pdec({ intent: 'angry', signals: on }).kind, 'stop');
+  check('price: noise still makes no card', pdec({ intent: 'question', verdict: 'noise', signals: on }).reason, 'noise');
+  check('price: a closed window with no email is still a signal', pdec({ analysis: analysisFor([inMsg(25 * H, 'cuánto cuesta?')]), intent: 'question', signals: on, contact: {} }).reason, 'window_closed');
+  check('price: actions without a price question carry no price key', 'price' in dec({ intent: 'interested' }), false);
+
+  // the classifier
+  const cp = pg.buildClassifierPrompt({ contactName: 'Ana', tail: ask.tail, faq: NEW_FAQ });
+  check('price: the classifier is asked for price_question', [cp.includes('"price_question":true|false'), cp.includes('price_question: true when the lead asks what the service costs')], [true, true]);
+  check('price: faq_covered keeps its meaning (no price), so the old FAQ changes nothing', cp.includes('without a price, a promise or a guess'), true);
+  check('price: the flag parses', pg.parseClassification('{"verdict":"hot","intent":"question","call_request":false,"faq_covered":false,"price_question":true}').priceQuestion, true);
+  check('price: only a real true counts', ['"true"', 'false', '1', 'null'].map((x) => pg.parseClassification(`{"verdict":"hot","intent":"question","price_question":${x}}`).priceQuestion), [false, false, false, false]);
+  check('price: an answer without the flag, or unreadable, is not a price question', [pg.parseClassification('{"verdict":"hot","intent":"question"}').priceQuestion, pg.parseClassification('no json').priceQuestion], [false, false]);
+
+  // the validator
+  const vp = (t, o = {}) => pg.validateDraft(t, { channel: 'whatsapp', faq: NEW_FAQ, ...o });
+  check('price: the approved answer passes when the lead asked', vp(ANSWER, { priceAsked: true }), { ok: true, problems: [] });
+  check('price: the same answer unasked is blocked', vp(ANSWER).problems, ['gives the price unasked']);
+  check('price: with a FAQ that has no range, the range is a price like any other', pg.validateDraft(ANSWER, { channel: 'whatsapp', faq: OLD_FAQ, priceAsked: true }).problems, ['mentions a price']);
+  check('price: another amount is blocked even when asked', vp('Depende de su caso, pero ronda los 5,000 dólares. Qué vende hoy?', { priceAsked: true }).problems, ['mentions a price']);
+  check('price: an amount with no sign and the word dólares is caught now', vp('Cuesta 5000 dólares.').problems, ['mentions a price']);
+  check('price: the range plus another amount is blocked', vp('Va de 3,000 a 7,500 dólares, o 500 dólares al mes. Qué vende hoy?', { priceAsked: true }).problems, ['mentions a price']);
+  check('price: the range reworded is blocked', ['Va entre 3,000 y 7,500 dólares. Qué vende hoy?', 'Va de 3000 a 7500 según el caso. Qué vende hoy?', 'Va de 3k a 7.5k. Qué vende hoy?', 'Desde 3,000 dólares. Qué vende hoy?'].map((t) => vp(t, { priceAsked: true }).problems.join()), ['mentions a price', 'mentions a price', 'mentions a price', 'mentions a price']);
+  check('price: the dollar sign is blocked even on the right numbers', vp('Va de $3,000 a $7,500. Qué vende hoy?', { priceAsked: true }).problems, ['mentions a price']);
+  check('price: amounts in words and other currencies are caught', ['Son tres mil dólares.', 'Son 50,000 pesos.', 'Son USD 4,000.', 'Son ₡500,000.'].map((t) => vp(t).problems.join()), ['mentions a price', 'mentions a price', 'mentions a price', 'mentions a price']);
+  check('price: the top of the range alone is not whitelisted by the FAQ', vp('Lo más completo son 7,500 dólares.', { priceAsked: true }).problems, ['mentions a price']);
+  check('price: a case study amount the FAQ states passes', vp('Un ejemplo: Un cliente cobró 71,000 dólares en 42 días. Qué vende usted?').ok, true);
+  check('price: the lead\'s own figure is not repeated', vp('Perfecto, con proyectos de 2,500 dólares su caso vale la pena. Qué vende hoy?').problems, ['mentions a price']);
+  check('price: the old floor is blocked once the FAQ drops it', [vp('Esto funciona desde 1,500 dólares por cliente.').ok, pg.validateDraft('Esto funciona desde 1,500 dólares por cliente.', { faq: OLD_FAQ }).ok], [false, true]);
+  check('price: plain numbers are not money', vp('Son 14 días hábiles y de 10 a 30 reuniones al mes. Le sirve mañana a las 10:00 am?').ok, true);
+  check('price: what money figures are read', pg.moneyFigures('$5,000 y 71,000 dólares, 7.5k, mil dólares, 30 reuniones').map((f) => f.digits), ['5000', '71000', '75', '']);
+
+  // the drafter and the second read
+  const pr = (faq, action = { step: 'reply' }) => pg.buildDraftPrompt({ action, thread: '', contactName: 'Ana', intentLabel: 'pregunta', stageName: 'New Lead', faq, channel: 'whatsapp' });
+  const onP = pr(NEW_FAQ);
+  const offP = pr(OLD_FAQ);
+  check('price on: the drafter is told the exact range, three times (playbook, example, fixed rule)', (onP.system.match(/de 3,000 a 7,500 dólares/g) || []).length >= 3, true);
+  check('price on: no line still deflects the price to the call', /no se dice un número por chat|Nunca diga precios|El precio se ve en la llamada\./.test(onP.system), false);
+  check('price on: no plans, instalments or discounts', onP.system.includes('nunca planes, cuotas, formas de pago ni descuentos'), true);
+  check('price on: promises of results stay forbidden', onP.system.includes('Nunca diga garantías ni promesas de resultados o de clientes.'), true);
+  check('price off: the prompt is the one before this rule', [offP.system.includes('Nunca diga precios, planes, descuentos, garantías ni promesas de resultados o de clientes. El precio se ve en la llamada.'), offP.system.includes('no se dice un número por chat'), /3,000 a 7,500/.test(offP.system)], [true, true, false]);
+  check('price: the FAQ in force is the one in the prompt', [onP.system.includes(NEW_FAQ), offP.system.includes(OLD_FAQ)], [true, true]);
+  check('price: the lead asked → the drafter is told to answer it first', [pr(NEW_FAQ, { step: 'reply', price: true }).user.includes('El prospecto pregunta el precio: conteste primero eso'), onP.user.includes('pregunta el precio')], [true, false]);
+  check('price: the example answer in the prompt passes the validator', vp(/NOSOTROS: (Depende del nivel[^\n]+)/.exec(onP.system)[1], { priceAsked: true }).ok, true);
+  check('price: playbook rules swap one line and keep the count', [pg.playbookRules(true).length, pg.playbookRules(false).join('|') === pg.PLAYBOOK_RULES.join('|'), pg.playbookRules(true).filter((r, i) => r !== pg.PLAYBOOK_RULES[i]).length], [pg.PLAYBOOK_RULES.length, true, 1]);
+  const rOn = pg.buildReviewPrompt({ thread: 'PROSPECTO: cuánto cuesta?', draft: ANSWER, contactName: 'Ana', channel: 'whatsapp', priceOn: true });
+  const rOff = pg.buildReviewPrompt({ thread: 'PROSPECTO: cuánto cuesta?', draft: 'Eso lo vemos en la llamada.', contactName: 'Ana', channel: 'whatsapp' });
+  check('price on: the second read knows the range is the house rule', [rOn.system.includes('lo correcto es contestar con el rango aprobado (de 3,000 a 7,500 dólares'), rOn.system.includes('Un borrador que esquiva esa pregunta')], [true, true]);
+  check('price off: the second read is unchanged', /rango aprobado/.test(rOff.system), false);
+
+  // wiring
+  const SRC3 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  check('index: the switch is read from the FAQ in force', /const GUARDIAN_PRICE_BY_CHAT = guardian\.priceByChat\(GUARDIAN_FAQ\);/.test(SRC3), true);
+  check('index: the decision gets the classifier flag and the switch', /priceQuestion: cls\.priceQuestion, priceInFaq: GUARDIAN_PRICE_BY_CHAT/.test(SRC3), true);
+  check('index: the validator gets the FAQ in force and whether the lead asked', /validateDraft\(parsed\.draft, \{[^}]*faq: GUARDIAN_FAQ, priceAsked: action\.price === true \}\)/.test(SRC3), true);
+  check('index: the second read is told when price by chat is on', /buildReviewPrompt\(\{ thread, draft, contactName, channel, priceOn: GUARDIAN_PRICE_BY_CHAT \}\)/.test(SRC3), true);
+  check('index: the stored verdict keeps the flag', /faqCovered: cls\.faqCovered, priceQuestion: cls\.priceQuestion, reason_es/.test(SRC3), true);
+  check('index: each run logs the switch and the price questions it took', [/priceByChat: GUARDIAN_PRICE_BY_CHAT \}/.test(SRC3), /if \(action\.price\) \{ out\.price = true; stats\.priceAnswers/.test(SRC3)], [true, true]);
 }
 
 if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }

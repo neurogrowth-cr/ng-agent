@@ -24726,6 +24726,9 @@ const GUARDIAN_MAX_SILENT_READS = Number(process.env.GUARDIAN_MAX_SILENT_READS |
 const GUARDIAN_SETTER_SLACK_ID = process.env.GUARDIAN_SETTER_SLACK_ID || 'U0BFA4SRVQC'; // Sebastián
 const GUARDIAN_SETTER_GHL_ID = process.env.GUARDIAN_SETTER_GHL_ID || 'Wdjte1temxfR0lpi5RGV';
 const GUARDIAN_FAQ = String(process.env.GUARDIAN_FAQ || '').trim() || guardian.DEFAULT_FAQ;
+// Price by chat (Ron, 2026-12-18) is on when the FAQ in force carries the
+// approved range. A GUARDIAN_FAQ without it keeps price questions with the setter.
+const GUARDIAN_PRICE_BY_CHAT = guardian.priceByChat(GUARDIAN_FAQ);
 const GUARDIAN_EMAIL_SUBJECT = process.env.GUARDIAN_EMAIL_SUBJECT || 'Seguimiento de NeuroGrowth';
 const _guardianThreadCache = new Map();  // conversationId → { lastMessageDate, messages }
 const _guardianVerdictCache = new Map(); // newest inbound message id → classification
@@ -24770,7 +24773,7 @@ async function guardianClassify(convo, analysis, correlationId) {
     }
   }
   _guardianVerdictCache.set(verdictId, cls);
-  await upsertKnowledge('process', key, JSON.stringify({ verdict: cls.verdict, intent: cls.intent, callRequest: cls.callRequest, faqCovered: cls.faqCovered, reason_es: cls.reason_es }), GUARDIAN_KEY);
+  await upsertKnowledge('process', key, JSON.stringify({ verdict: cls.verdict, intent: cls.intent, callRequest: cls.callRequest, faqCovered: cls.faqCovered, priceQuestion: cls.priceQuestion, reason_es: cls.reason_es }), GUARDIAN_KEY);
   return cls;
 }
 
@@ -24798,7 +24801,7 @@ async function guardianFreeSlotLabels(now = Date.now()) {
 // Second read (Ron, 2026-11-19): a separate call re-reads the whole chat and
 // the draft. Never throws: a failed review is a doubt, so nothing goes out alone.
 async function guardianReview({ thread, draft, contactName, channel }, correlationId) {
-  const { system, user } = guardian.buildReviewPrompt({ thread, draft, contactName, channel });
+  const { system, user } = guardian.buildReviewPrompt({ thread, draft, contactName, channel, priceOn: GUARDIAN_PRICE_BY_CHAT });
   try {
     const t0 = Date.now();
     const res = await anthropic.messages.create({
@@ -24860,7 +24863,7 @@ async function guardianDraftOnce({ action, messages, convo, cls, stageName }, co
     }
     const parsed = guardian.parseDraft((res.content || []).filter((b) => b.type === 'text').map((b) => b.text).join(''));
     if (!parsed.ok) { last = { draft: '', problems: [parsed.error], reason_es: '' }; feedback = `${extraFeedback || ''}\n\nSu respuesta anterior no era JSON válido (${parsed.error}). Responda solo el objeto JSON.`; continue; }
-    const v = guardian.validateDraft(parsed.draft, { allowedUrls: [IG_GUIDE_BOOKING_URL, IG_GUIDE_URL], channel: action.channel });
+    const v = guardian.validateDraft(parsed.draft, { allowedUrls: [IG_GUIDE_BOOKING_URL, IG_GUIDE_URL], channel: action.channel, faq: GUARDIAN_FAQ, priceAsked: action.price === true });
     last = { draft: parsed.draft, problems: v.problems, reason_es: parsed.reason_es, known_es: parsed.known_es };
     if (v.ok) return last;
     feedback = `${extraFeedback || ''}\n\nSu borrador anterior rompió estas reglas: ${v.problems.join('; ')}. Corríjalo.`;
@@ -25071,7 +25074,7 @@ async function runGuardianCheck(correlationId) {
   if (!guardianActive()) return;
   const mode = guardianMode();
   const now = Date.now();
-  const stats = { mode, cards: 0, waiting: 0, silentCandidates: 0, silentRead: 0, leadsRead: 0, classified: 0, drafted: 0, signals: 0, stops: 0, skips: {}, failures: 0, capHit: false, dayCapHit: false };
+  const stats = { mode, cards: 0, waiting: 0, silentCandidates: 0, silentRead: 0, leadsRead: 0, classified: 0, drafted: 0, signals: 0, stops: 0, skips: {}, failures: 0, capHit: false, dayCapHit: false, priceByChat: GUARDIAN_PRICE_BY_CHAT };
   try {
     await guardianRun(now, mode, stats, correlationId);
     await guardianFailureState(false);
@@ -25289,7 +25292,7 @@ async function guardianRun(now, mode, stats, correlationId) {
       const stageId = card.pipelineStageId;
       const action = guardian.decideAction({
         analysis, intent: cls && cls.intent, verdict: cls && cls.verdict,
-        signals: cls ? { callRequest: cls.callRequest, faqCovered: cls.faqCovered } : {},
+        signals: cls ? { callRequest: cls.callRequest, faqCovered: cls.faqCovered, priceQuestion: cls.priceQuestion, priceInFaq: GUARDIAN_PRICE_BY_CHAT } : {},
         thread, contact: { email: c.email, phone: c.phone }, stageId, now,
       });
       if (action.kind === 'skip') { skip(action.reason); return; }
@@ -25377,6 +25380,8 @@ async function guardianRun(now, mode, stats, correlationId) {
       }
       if (guardian.countsTowardDayCap(action.step)) cardsToday++;
       const out = { action_id: actionId, contact_id: c.contactId, step: action.step, channel: row.channel, intent: row.intent, reason: action.reason, mode, problems: d.problems };
+      // Price questions Max took (the range goes in the draft or the suggestion).
+      if (action.price) { out.price = true; stats.priceAnswers = (stats.priceAnswers || 0) + 1; }
       if (action.kind === 'signal') {
         stats.signals++;
         guardianLog('guardian_signal', 'ok', out, correlationId);
