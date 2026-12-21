@@ -6,7 +6,12 @@
 //   node scripts/backfill-ig-ad-text.js --since 2026-11-01 --until 2026-11-30
 //   node scripts/backfill-ig-ad-text.js --out ids.txt                    # also save the matching ids
 //   node scripts/backfill-ig-ad-text.js --write --expect 186             # mark them
+//   node scripts/backfill-ig-ad-text.js --ad-by-video                    # dry run: which ad, for the ones marked
+//   node scripts/backfill-ig-ad-text.js --ad-by-video --write --expect 134
 //
+// --ad-by-video looks only at contacts already marked that still say "not known
+// which", and writes that one field when the chat's video says which ad
+// (lib/igAdVideo.js).
 // --write needs --expect N, the count somebody approved from a dry run, and
 // writes nothing when the count found differs or a chat could not be read.
 // --limit N marks only the first N of them, for a first look at real contacts.
@@ -18,11 +23,13 @@
 try { require('dotenv').config(); } catch { /* env may already be set */ }
 const fs = require('fs');
 const lib = require('../lib/igAdText');
+const video = require('../lib/igAdVideo');
 const { AD_FIELD_NAME } = require('../lib/firstTouchAd');
 
 const args = process.argv.slice(2);
 const opt = (name, fallback = null) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : fallback; };
 const WRITE = args.includes('--write');
+const BY_VIDEO = args.includes('--ad-by-video');
 const EXPECT = opt('expect') == null ? null : Number(opt('expect'));
 const LIMIT = opt('limit') == null ? Infinity : Number(opt('limit'));
 const SINCE = opt('since', '2026-10-01');
@@ -72,42 +79,51 @@ async function inParallel(items, n, fn) {
 async function main() {
   if (!process.env.GHL_API_KEY || !LOC) throw new Error('GHL_API_KEY and GHL_LOCATION_ID are required');
   if (WRITE && !Number.isInteger(EXPECT)) throw new Error('--write needs --expect <count approved from a dry run>');
-  const texts = await lib.fetchButtonTexts({ meta, adAccountId: process.env.META_AD_ACCOUNT_ID });
+  const adSets = await lib.fetchAdSets({ meta, adAccountId: process.env.META_AD_ACCOUNT_ID });
+  const texts = lib.buttonTextsFromAdSets(adSets);
   if (!texts.length) throw new Error('Meta shows no button text on any Instagram DM ad, nothing to compare with');
   console.log(`button texts read from Meta: ${texts.length}`);
+  const field = ((await ghl('GET', `/locations/${LOC}/customFields`)).customFields || [])
+    .find((f) => String(f.name || '').trim().toLowerCase() === AD_FIELD_NAME.toLowerCase());
+  if (!field) throw new Error(`GHL custom field "${AD_FIELD_NAME}" does not exist, nothing written`);
+  const ads = BY_VIDEO ? await video.readAdVideos({ meta }, adSets, []) : [];
+  for (const a of ads) console.log(`ad ${a.id} "${a.name}": ${Object.values(a.videos).join(', ') || 'no video'} seconds`);
 
   const contacts = await contactsBetween(SINCE, UNTIL);
-  const verdicts = {}; const matches = [];
+  const verdicts = {}; const matches = []; const adOf = new Map(); const byAd = {};
   await inParallel(contacts, 10, async (c) => {
     let v;
-    try { v = (await lib.recognizeIgAdLead({ ghl, locationId: LOC }, c, texts)).verdict; }
-    catch (e) { v = 'error'; console.error(`FAILED ${c.id}: ${e.message}`); }
+    try {
+      const deps = { ghl, locationId: LOC };
+      const r = BY_VIDEO ? await lib.adFromChat(deps, c, { texts, ads }, field.id) : await lib.recognizeIgAdLead(deps, c, texts);
+      v = r.verdict;
+      if (r.ad) { adOf.set(c.id, r.ad); byAd[r.ad.name] = (byAd[r.ad.name] || 0) + 1; }
+    } catch (e) { v = 'error'; console.error(`FAILED ${c.id}: ${e.message}`); }
     verdicts[v] = (verdicts[v] || 0) + 1;
-    if (v === 'match') matches.push(c);
+    if (v === (BY_VIDEO ? 'named' : 'match')) matches.push(c);
   });
   matches.sort((a, b) => a.dateAdded.localeCompare(b.dateAdded));
   const byMonth = {};
   for (const c of matches) byMonth[c.dateAdded.slice(0, 7)] = (byMonth[c.dateAdded.slice(0, 7)] || 0) + 1;
   console.log(`${SINCE} to ${UNTIL}: ${contacts.length} contacts`, JSON.stringify(verdicts));
-  console.log(`MATCHES ${matches.length}`, JSON.stringify(byMonth));
-  if (opt('out')) fs.writeFileSync(opt('out'), matches.map((c) => c.id).join('\n') + '\n');
+  console.log(`MATCHES ${matches.length}`, JSON.stringify(byMonth), BY_VIDEO ? JSON.stringify(byAd) : '');
+  if (opt('out')) fs.writeFileSync(opt('out'), matches.map((c) => [c.id, adOf.has(c.id) ? adOf.get(c.id).id : ''].join(' ').trim()).join('\n') + '\n');
   if (!WRITE) { console.log('DRY RUN, nothing written'); return; }
 
   if (verdicts.error) throw new Error(`${verdicts.error} chats could not be read, nothing written`);
   if (matches.length !== EXPECT) throw new Error(`found ${matches.length}, approved ${EXPECT}: nothing written`);
-  const field = ((await ghl('GET', `/locations/${LOC}/customFields`)).customFields || [])
-    .find((f) => String(f.name || '').trim().toLowerCase() === AD_FIELD_NAME.toLowerCase());
-  if (!field) throw new Error(`GHL custom field "${AD_FIELD_NAME}" does not exist, nothing written`);
   const counts = { written: 0, skipped: 0, failed: 0 };
   await inParallel(matches.slice(0, LIMIT), 4, async (c) => {
     try {
       const now = (await ghl('GET', `/contacts/${c.id}`)).contact; // somebody may have filled it since
-      const skip = lib.skipReason(now);
+      const skip = BY_VIDEO ? (lib.awaitsAd(now, field.id) ? null : 'not_waiting') : lib.skipReason(now);
       if (skip) { counts.skipped++; console.log(`skipped ${c.id}: ${skip}`); return; }
-      await ghl('PUT', `/contacts/${c.id}`, lib.markBody(now, field.id));
+      const ad = adOf.get(c.id);
+      await ghl('PUT', `/contacts/${c.id}`, BY_VIDEO ? { customFields: [{ id: field.id, field_value: video.deducedFieldValue(ad) }] } : lib.markBody(now, field.id));
       const after = (await ghl('GET', `/contacts/${c.id}`)).contact;
-      if (!lib.isMarked(after)) throw new Error('GHL answered ok but the source did not change');
-      counts.written++; console.log(`marked ${c.id}`);
+      const done = BY_VIDEO ? (lib.igAdFromVideo(after) || {}).adId === ad.id : lib.isMarked(after);
+      if (!done) throw new Error('GHL answered ok but the contact did not change');
+      counts.written++; console.log(BY_VIDEO ? `named ${c.id}: ${ad.name}` : `marked ${c.id}`);
     } catch (e) { counts.failed++; console.error(`FAILED ${c.id}: ${e.message}`); }
   });
   console.log('WRITE', JSON.stringify(counts));
