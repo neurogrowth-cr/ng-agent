@@ -1976,3 +1976,8 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Cost.** After any change to a workspace row, that client's replies from before the change are not judged. 7 of 59 Kai workspaces changed in the 7 days to 2026-12-21.
 - **Not covered.** The admin form's own toggle (dash `PATCH /api/admin/reply-agent/workspaces/[id]`) does not write `updated_at` and the table has no trigger, so a hand switch-on within 6 hours of such a reply can still alert.
 - **Not changed.** Replies that arrive while a client's Kai is off stay in the dashboard inbox and get no draft when Kai comes back: the thread watch only reads leads Kai already has a row for. For this client that is five replies from 2026-12-18 to 12-19, one of them answered since.
+
+## 2026-12-21: correction to the #684 entry, and Kai now picks those replies up (ng-automation #210)
+
+- **Correction.** The #684 entry says one of the five replies from the off period was "answered since". It was not: the two later outbound rows on that thread were campaign touches (a profile visit and a like), not messages. All five were unanswered.
+- **No longer true.** "Replies that arrive while a client's Kai is off get no draft when Kai comes back": since ng-automation #210 (live 2026-12-21 16:22 UTC) Kai runs them when the agent comes back on, old ones for review only. First run: 6 stored rows for that client, nothing sent to a prospect. `kai_intake` is unchanged: a reply from an off period still gets no Kai row within 30 minutes, so the #684 rule is still needed.
