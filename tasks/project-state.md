@@ -1917,9 +1917,10 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Dry run, real data, 150 days.** 63 without a reason: 28 would be filled, 5 unclear, 30 with no REVI call. `node scripts/lost-reason-fill-dry.js --days 150`.
 - **Tests.** `test/lost-reason-fill.test.js`, 17.
 - **Open.** Ron: apply the dash migration, then set `LOST_REASON_FILL_MODE=live` on Railway (and the 150-day lookback for the first run only). Then check the first live summary line against the portal rows. Recipe: `~/automations/ops/recipes/lost-reason-fill.md`.
+
 ## 2026-12-20: Max's OpenAI key is a reference to Kai's (Railway, no code)
 
-- **Decision.** Ron, 2026-12-20 ("can we use the same as KAIs?", "Sí, póngala"). Strategy #265. It closes the "Open" line of the entry above.
+- **Decision.** Ron, 2026-12-20 ("can we use the same as KAIs?", "Sí, póngala"). Strategy #265. It closes the "Open" line of the voice notes entry of the same day (#669).
 - **What changed.** `OPENAI_API_KEY` on ng-pm-MAX is the Railway reference `${{ng-automation-KAI.OPENAI_API_KEY}}`, set with the Railway CLI at 20:07 CR. No key value was typed or shown. The value Max held before, rejected with 401, is gone.
 - **What it implies.** One key for Kai and Max: their spend shows together in OpenAI, rotating Kai's key rotates Max's, revoking it stops both.
 - **Verified.** The variable exists on Kai's service and is not empty. Max's resolves to the same value as Kai's (compared inside a script that prints only yes or no). Railway `82acd5de` SUCCESS with a clean boot. The 20:15 guardian run ended `ok` with 0 failures (61 leads read, 24 classified).
