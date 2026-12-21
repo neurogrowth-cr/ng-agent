@@ -27484,7 +27484,7 @@ async function runLostReasonFill(_correlationId) {
   const dryRun = process.env.LOST_REASON_FILL_MODE !== 'live';
   const lookbackDays = Math.max(1, Number(process.env.LOST_REASON_FILL_LOOKBACK_DAYS) || lostReasonFill.DEFAULT_LOOKBACK_DAYS);
   const maxPerRun = Math.max(1, Number(process.env.LOST_REASON_FILL_MAX_PER_RUN) || lostReasonFill.DEFAULT_MAX_PER_RUN);
-  const { tally } = await lostReasonFill.run({
+  const { tally, items } = await lostReasonFill.run({
     portal: portalSupabase,
     revi: reviSupabase,
     classify: async (prompt) => {
@@ -27508,7 +27508,72 @@ async function runLostReasonFill(_correlationId) {
     log: (line) => console.log(line),
   }, { dryRun, lookbackDays, maxPerRun });
   console.log(lostReasonFill.summaryLine(tally, dryRun));
+  try { await askClosersForLostReasons(items); }
+  catch (e) { console.error('Lost reason ask failed:', e.message); }
   return tally;
+}
+
+// No REVI call, or REVI could not tell: the closer is the only source, so Max
+// asks once by DM, one reaction per reason (lib/lostReasonFill.js, pickAsks).
+// LOST_REASON_ASK_MODE=live arms the DMs; anything else only logs who would be
+// asked. An unmapped closer is reported to Ron like every other closer DM loop.
+async function askClosersForLostReasons(items) {
+  const live = process.env.LOST_REASON_ASK_MODE === 'live';
+  const pending = (items || []).filter((it) => it.status === 'no_call' || it.status === 'unclear');
+  if (!pending.length) return;
+  const asked = new Set();
+  for (const it of pending) {
+    const { data, error } = await supabase.from('agent_knowledge').select('key').eq('key', lostReasonFill.ASK_MARKER_PREFIX + it.appointmentId).limit(1);
+    if (error) throw new Error('agent_knowledge read failed: ' + error.message);
+    if (data && data.length) asked.add(it.appointmentId);
+  }
+  const { asks, unmapped } = lostReasonFill.pickAsks(pending, {
+    asked,
+    slackIdFor: (id) => CLOSER_SLACK[id] || CLOSER_SLACK[String(id || '').toLowerCase()] || null,
+  });
+  if (!live) {
+    console.log(`Lost reason ask (DRY RUN): would ask about ${asks.length} outcome(s) across ${new Set(asks.map((a) => a.slackId)).size} closer(s); ${Object.keys(unmapped).length} closer id(s) unmapped.`);
+    return;
+  }
+  let sent = 0;
+  for (const a of asks) {
+    const lang = outcomeList.listLang(a.slackId, RON_SLACK_ID);
+    try {
+      const posted = await slack.client.chat.postMessage({
+        channel: a.slackId,
+        text: lostReasonFill.buildAskMessage({ prospectName: a.prospectName, callAt: a.callAt, outcome: a.outcome, status: a.status, lang }),
+        metadata: { event_type: lostReasonFill.ASK_EVENT, event_payload: { appointment_id: a.appointmentId, closer_slack_id: a.slackId, lang } },
+      });
+      await upsertKnowledge('process', lostReasonFill.ASK_MARKER_PREFIX + a.appointmentId, `asked|${new Date().toISOString()}`, 'lost-reason-ask');
+      for (const o of lostReasonFill.ASK_OPTIONS) {
+        await slack.client.reactions.add({ channel: posted.channel, timestamp: posted.ts, name: o.emoji }).catch(() => {});
+      }
+      sent += 1;
+    } catch (e) {
+      console.warn(`Lost reason ask: could not ask about ${a.appointmentId}: ${e.message}`);
+    }
+  }
+  console.log(`Lost reason ask (LIVE): asked about ${sent} of ${asks.length} outcome(s).`);
+  await reportUnmappedClosers('Lost reason ask', unmapped);
+}
+
+// The closer's tap on a question (reaction Route -0.42). Only the closer who
+// was asked, or Ron, can answer. The RPC fills an empty reason only.
+async function handleLostReasonAskReaction(event, baseEmoji, payload) {
+  if (event.user !== payload.closer_slack_id && event.user !== RON_SLACK_ID) return;
+  const option = lostReasonFill.askOptionForEmoji(baseEmoji);
+  if (!option) return;
+  const lang = payload.lang === 'en' ? 'en' : 'es';
+  const reply = (text) => slack.client.chat.postMessage({ channel: event.item.channel, thread_ts: event.item.ts, text }).catch(() => {});
+  const res = await writeLostReasonToPortal({ appointmentId: payload.appointment_id, lostReason: option.reason, objection: null });
+  if (!res.ok) {
+    await reply(lang === 'en' ? `I could not save it: ${res.message}.` : `No pude guardarlo: ${res.message}.`);
+    logActivity({ event_type: 'action', event_source: 'slack_reaction', action: 'lostReasonAnswered', status: 'error', actor_user_id: event.user, error_message: String(res.message || '').slice(0, 300) });
+    return;
+  }
+  await reply(lostReasonFill.buildAskSavedLine({ option, filled: res.filled, lang }));
+  logActivity({ event_type: 'action', event_source: 'slack_reaction', action: 'lostReasonAnswered', status: 'ok', actor_user_id: event.user,
+    output: { appointment_id: payload.appointment_id, lost_reason: option.reason, filled: res.filled } });
 }
 
 // One-shot run at boot, for the first backfill or a check that should not wait
@@ -28758,6 +28823,24 @@ slack.event('reaction_added', async ({ event }) => {
         }
       } catch (wgErr) {
         console.log('wa group match reaction pre-route miss:', wgErr.message);
+      }
+    }
+
+    // Route -0.42: a closer's answer to "why was it lost?" (one reaction per
+    // reason), in the closer's DM with Max, identified by message metadata.
+    // Its emojis belong to no other route. Falls through untouched on a miss.
+    if (String(event.item.channel || '').startsWith('D') && lostReasonFill.ASK_EMOJIS.has(baseEmoji)) {
+      try {
+        const hist = await slack.client.conversations.history({
+          channel: event.item.channel, latest: event.item.ts, limit: 1, inclusive: true, include_all_metadata: true,
+        });
+        const msg = hist.messages && hist.messages[0];
+        if (msg && msg.ts === event.item.ts && msg.metadata?.event_type === lostReasonFill.ASK_EVENT && msg.metadata.event_payload) {
+          await handleLostReasonAskReaction(event, baseEmoji, msg.metadata.event_payload);
+          return;
+        }
+      } catch (lrErr) {
+        console.log('lost reason ask reaction pre-route miss:', lrErr.message);
       }
     }
 

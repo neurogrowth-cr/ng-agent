@@ -51,4 +51,11 @@ const lr = require('../lib/lostReasonFill');
   for (const it of items) if (it.status === 'would_fill') byReason[`${it.outcome}:${it.lostReason}`] = (byReason[`${it.outcome}:${it.lostReason}`] || 0) + 1;
   console.log('\n' + JSON.stringify(byReason, null, 1));
   console.log(lr.summaryLine(tally, true));
+  // Who Max would ask (lib pickAsks). Closers are shown by their id; whether
+  // each has a Slack mapping is decided in index.js (CLOSER_SLACK).
+  const { asks } = lr.pickAsks(items, { slackIdFor: (id) => id });
+  const perCloser = {};
+  for (const a of asks) perCloser[a.closerId] = (perCloser[a.closerId] || 0) + 1;
+  console.log(`Would ask the closer about ${asks.length} outcome(s): ${JSON.stringify(perCloser)}`);
+  for (const a of asks) console.log(`  ${String(a.appointmentId).slice(0, 8)}  ${a.outcome}  ${a.status}  ${a.closerId}`);
 })().catch((e) => { console.error(e.message); process.exit(1); });
