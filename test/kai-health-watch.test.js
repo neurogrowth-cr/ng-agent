@@ -368,6 +368,7 @@ function digestData({ yesterday, baseline, extra = {} }) {
 
   // A prospect's no closed by Kai is the normal path: not a skip, not a missing Slack post.
 check('a reply put back by hand after an outage is not a lost reply', [/l\.metadata->>'recovered' IS NULL/.test(kai.SQL.missedReplies), /l\.event_data->'eventData'->>'recoveredFrom' IS NULL/.test(kai.SQL.missedReplies)], [true, true]);
+check('a reply from before the workspace last changed (Kai may have been off) is not a lost reply', /\(w\.updated_at IS NULL OR w\.updated_at < l\.created_at\)/.test(kai.SQL.missedReplies), true);
 check('a late webhook Kai logged as a duplicate is not a lost reply', [
   /d\.event = 'duplicate_ignored'/.test(kai.SQL.missedReplies),
   /JOIN prosp_reply_queue dq ON dq\.id = d\.queue_id/.test(kai.SQL.missedReplies),
