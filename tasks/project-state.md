@@ -1954,3 +1954,16 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Not verified.** A real lead's price question, which needs the FAQ swap. The first `guardian_run` row with `priceByChat` (next run 08:00 CR on 2026-12-21).
 - **Not touched.** `lib/igGuideReplies.js` keeps its own price check, with the "1,500 dólares en adelante" exception, for the Instagram guide drafts Ron approves one by one.
 - **Open.** Ron: go for the `GUARDIAN_FAQ` swap. After it: read `priceAnswers`, and the booking rate of price answers against the 0 of 22 of the 2026-12-16 audit.
+
+## 2026-12-20: Instagram ad leads GHL did not record, recognized by the ad's button text (#678, merge 6aea5db)
+
+- **Why.** GHL kept the ad on 185 Instagram contacts created from 2026-10-01 to 2026-12-20, and 186 more opened the chat with the exact text of the ad's button and carried no ad. They read as organic in every report. Ron, 2026-12-20: "si" to marking the new ones and the 186 past ones.
+- **Rule.** `lib/igAdText.js`, pure. Exact button text (accents, case and punctuation aside), in one of the person's first 3 messages, within 10 minutes of the first, on a contact whose first touch is Instagram, with no ad and an empty source. A button under 4 words is never used.
+- **Texts.** Read from Meta every hour (ad sets with `destination_type` INSTAGRAM_DIRECT) into `agent_knowledge` `process` / `ig-ad-texts`. New texts are added, old ones stay. Today there is one.
+- **What it writes.** GHL contact `source` "Instagram Ads" and "Anuncio de origen" "Anuncio de Instagram, no se sabe cuál", each only when empty. Never an ad id or name. In the sweep also `lead_posts.source` "Social media" to "Paid Social".
+- **When.** `markIgAdLeadAtIntake` in the lead webhook, and `runIgAdTextSweep` at minute 25 of every hour over the last 48 h, because the button text is often the second message. Declared in `STATIC_CRON_SCHEDULES`. Kill switch `IG_AD_TEXT=off`. Recipe: `~/automations/ops/recipes/ig-ad-text.md`.
+- **Reports.** `lib/adAttribution.js`: one row "Instagram ad (which one unknown)", inside the ad totals, with no cost of its own, not looked up in Meta, never SCALE or KILL. GHL's ad and an ad set by hand win over it. `get_lead_ad_source` says the ad is not known.
+- **Past leads.** `scripts/backfill-ig-ad-text.js`, dry run by default, `--write` needs `--expect <approved count>`. Run on 2026-12-20: 186 marked, 0 failed, the same people as the approved list. In the portal, 13 `revops_prospects` rows went from `lead_source` "ghl" to "Instagram Ads"; the one sale of the group had been set by hand before and was not touched.
+- **Verified.** All 34 published GHL workflows read before writing: none starts on a change of source or of that field. After writing, 186 of 186 read back marked and no message in or out of any of them. First live sweep 21:25 CR: 12 leads, 4 with their ad, 5 already marked, 3 other openings.
+- **Not verified.** The first new lead marked by Max on his own. Whether the Instagram profile offers the same button to people who did not come from an ad (Meta refused the read, 401). One active ad ("Testimonial Recap Ad") shows no button text, so its unrecorded leads stay unmarked.
+- **Not changed.** `lead_posts` rows older than 48 h keep "Social media", so past weekly lead counts by source stay as they were.
