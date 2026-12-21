@@ -1994,3 +1994,13 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **How sure the ad is.** Two people have both an ad recorded by GHL and an ad video in the chat, and both agree. The other 183 with a recorded ad have no ad video.
 - **Not done.** `ad_attribution_monthly` keeps October and November as they were stored. The dash does not read this field.
 - **Not verified.** The first new lead named by its video. The first new lead marked by #678 is seen (added 2026-12-21 04:09 CR, no video in its chat).
+
+## 2026-12-21: between two Instagram ads, the closest in time to the reply (#689, merge 2a5c42a)
+
+- **Why.** #686 left any doubt between ads as "not known which". Ron, 2026-12-21: "it has to picked the latest, meaning the closest in time to the reply". The reply is the message with the button text.
+- **What changed.** `closestAd` in `lib/igAdVideo.js`. Videos of two ads in the opening: the one nearest to the button text, before or after it. The same video in two ads: an ad already running by the reply beats one that was not, and of those the one launched closest to it (the later of `created_time` and the ad set's `start_time`, now read from Meta and kept in `ig-ad-texts`); launched together, the newer id. The second case is a reading of Ron's rule, no chat has shown it yet.
+- **Replaces in the #686 entry.** The 3 seconds of distance between ads and the stop when Meta gives no length for one ad are gone: that ad's own leads stay unnamed, the others are named. Same length now means within 0.5 s; the real difference is 0.12 s at most. A new ad's video needs about 1 second of difference, not 4, to be told apart by length.
+- **Unchanged.** Button text required, opening of 3 messages and 10 minutes, nobody named when Meta was not read this hour, GHL's ad and an ad set by hand win.
+- **Past leads.** Rechecked read only: the 134 keep their ad, none to correct. 11 have more than one video in the whole chat (6 the same ad's video twice, 5 other videos), none videos of two ads.
+- **Verified.** 130 test files green, eleven rules changed one at a time and eleven red tests.
+- **Not verified.** A live chat with two ads that fit.
