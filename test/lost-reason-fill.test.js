@@ -170,6 +170,92 @@ t('index.js wires the job: dry by default, the RPC, the cron and its liveness en
   assert.ok(/runLostReasonFill:\s+'0 16 \* \* \*'/.test(src));
 });
 
+const H = 3600 * 1000;
+const askItem = (id, extra = {}) => ({ appointmentId: id, outcome: 'lost', status: 'no_call', outcomeAt: new Date(NOW - 48 * H).toISOString(), closerId: 'closer@x.io', prospectName: 'Ana', callAt: '2026-12-17T16:00:00Z', ...extra });
+const slackIdFor = (id) => (id === 'closer@x.io' ? 'U1' : null);
+
+t('only no-call and unclear outcomes are asked about, once', () => {
+  const items = [askItem('a1'), askItem('a2', { status: 'unclear' }), askItem('a3', { status: 'filled' }), askItem('a4', { status: 'failed' }), askItem('a5')];
+  const { asks } = lr.pickAsks(items, { now: NOW, asked: new Set(['a5']), slackIdFor });
+  assert.deepStrictEqual(asks.map((a) => a.appointmentId), ['a1', 'a2']);
+  assert.strictEqual(asks[0].slackId, 'U1');
+});
+
+t('a no-call outcome waits a day for REVI; unclear does not; two weeks is too old', () => {
+  const fresh = new Date(NOW - 2 * H).toISOString();
+  const old = new Date(NOW - 15 * 86400000).toISOString();
+  const { asks } = lr.pickAsks([
+    askItem('fresh', { outcomeAt: fresh }),
+    askItem('fresh-unclear', { outcomeAt: fresh, status: 'unclear' }),
+    askItem('old', { outcomeAt: old }),
+    askItem('no-date', { outcomeAt: null }),
+  ], { now: NOW, slackIdFor });
+  assert.deepStrictEqual(asks.map((a) => a.appointmentId), ['fresh-unclear']);
+});
+
+t('a closer with no Slack id is counted, not asked; no closer is skipped', () => {
+  const { asks, unmapped } = lr.pickAsks([askItem('a1', { closerId: 'ghost@x.io' }), askItem('a2', { closerId: 'ghost@x.io' }), askItem('a3', { closerId: null })], { now: NOW, slackIdFor });
+  assert.deepStrictEqual(asks, []);
+  assert.deepStrictEqual(unmapped, { 'ghost@x.io': 2 });
+});
+
+t('at most five questions per closer per run', () => {
+  const items = Array.from({ length: 8 }, (_, i) => askItem('a' + i));
+  assert.strictEqual(lr.pickAsks(items, { now: NOW, slackIdFor }).asks.length, 5);
+});
+
+t('the question names the prospect, says why Max asks, and lists every option', () => {
+  const es = lr.buildAskMessage({ prospectName: 'Ana Mora', callAt: '2026-12-17T16:00:00Z', outcome: 'lost', status: 'no_call', lang: 'es' });
+  assert.ok(es.includes('¿Por qué se perdió *Ana Mora*') && es.includes('No hay llamada grabada'));
+  assert.ok(/llamada del 17 dic/.test(es));
+  for (const o of lr.ASK_OPTIONS) assert.ok(es.includes(o.char + ' ' + o.es), o.reason);
+  const dq = lr.buildAskMessage({ prospectName: 'Ana', callAt: null, outcome: 'disqualified', status: 'unclear', lang: 'es' });
+  assert.ok(dq.includes('se descalificó') && dq.includes('REVI analizó') && !dq.includes('llamada del'));
+  const en = lr.buildAskMessage({ prospectName: '', callAt: null, outcome: 'lost', status: 'no_call', lang: 'en' });
+  assert.ok(en.includes('Why was *this prospect* lost?'));
+  assert.ok(!/[\u2014\u2013]/.test(es + dq + en));
+});
+
+t('every option is a reason the portal accepts, on an emoji no other route uses', () => {
+  const portal = ['budget', 'timing', 'chose_competitor', 'no_decision', 'not_qualified', 'priority_shift', 'no_response', 'ghosted', 'other'];
+  const taken = ['white_check_mark', 'x', 'no_entry', 'no_entry_sign', 'negative_squared_cross_mark', 'zzz', 'hourglass', 'hourglass_flowing_sand', 'page_facing_up', 'ghost', 'no_good', 'thumbsdown', 'telephone_receiver'];
+  for (const o of lr.ASK_OPTIONS) {
+    assert.ok(portal.includes(o.reason), o.reason);
+    assert.ok(!taken.includes(o.emoji), o.emoji);
+    assert.strictEqual(lr.askOptionForEmoji(o.emoji).reason, o.reason);
+  }
+  assert.strictEqual(new Set(lr.ASK_OPTIONS.map((o) => o.emoji)).size, lr.ASK_OPTIONS.length);
+  assert.strictEqual(lr.askOptionForEmoji('white_check_mark'), null);
+});
+
+t('the saved line says what was stored, or that nothing changed', () => {
+  const option = lr.askOptionForEmoji('money_with_wings');
+  assert.strictEqual(lr.buildAskSavedLine({ option, filled: true, lang: 'es' }), 'Guardado: presupuesto o liquidez.');
+  assert.strictEqual(lr.buildAskSavedLine({ option, filled: false, lang: 'es' }), 'Ese ya tenía motivo, no cambié nada.');
+  assert.strictEqual(lr.buildAskSavedLine({ option, filled: true, lang: 'en' }), 'Saved: budget or cash flow.');
+});
+
+t('a run hands back what the question needs: closer, prospect, dates', async () => {
+  const a = appt('a1'); a.closer_id = 'closer@x.io'; a.prospect.full_name = 'Ana Mora';
+  const w = world({ outcomes: [outcome('a1')], appts: [a], scores: [], answer: '' });
+  const { items } = await lr.run(w.deps, { dryRun: true, now: NOW });
+  assert.deepStrictEqual(
+    { closerId: items[0].closerId, prospectName: items[0].prospectName, outcomeAt: items[0].outcomeAt, callAt: items[0].callAt, status: items[0].status },
+    { closerId: 'closer@x.io', prospectName: 'Ana Mora', outcomeAt: '2026-12-15T15:00:00Z', callAt: '2026-12-14T15:00:00Z', status: 'no_call' });
+});
+
+t('index.js asks dry by default, marks before seeding reactions, and only the asked closer or Ron answers', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
+  assert.ok(src.includes("process.env.LOST_REASON_ASK_MODE === 'live'"));
+  const ask = src.slice(src.indexOf('async function askClosersForLostReasons('), src.indexOf('async function handleLostReasonAskReaction('));
+  assert.ok(ask.indexOf('if (!live)') < ask.indexOf('chat.postMessage'));
+  assert.ok(ask.indexOf('upsertKnowledge(') > ask.indexOf('chat.postMessage') && ask.indexOf('upsertKnowledge(') < ask.indexOf('reactions.add'));
+  assert.ok(ask.includes("reportUnmappedClosers('Lost reason ask', unmapped)"));
+  const handler = src.slice(src.indexOf('async function handleLostReasonAskReaction('));
+  assert.ok(handler.indexOf('event.user !== payload.closer_slack_id && event.user !== RON_SLACK_ID') < handler.indexOf('writeLostReasonToPortal('));
+  assert.ok(src.includes('lostReasonFill.ASK_EMOJIS.has(baseEmoji)') && src.includes('msg.metadata?.event_type === lostReasonFill.ASK_EVENT'));
+});
+
 t('index.js has the boot run-once, claimed before it runs and called at boot', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
   const body = src.slice(src.indexOf('async function runLostReasonFillOnceIfRequested()'));
