@@ -2004,3 +2004,10 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Past leads.** Rechecked read only: the 134 keep their ad, none to correct. 11 have more than one video in the whole chat (6 the same ad's video twice, 5 other videos), none videos of two ads.
 - **Verified.** 130 test files green, eleven rules changed one at a time and eleven red tests.
 - **Not verified.** A live chat with two ads that fit.
+
+## 2026-12-22: Max announces a "Me interesa" click from the Plan page (#691, merge 155175c)
+
+- **Why.** Ron approved product bet E as a card, "let em come to us" (plan of record UPDATE 2026-12-22, strategy #269). The card is dash #807. Max refuses kinds he does not know, so he went first.
+- **What changed.** `lib/portalRequest.js`: kind `interest` on `POST /webhook/portal-request`. The post tags Ron and `@fulfillment`, names the company and what they asked about, and says we promised to write back. No priority line. A dry run tags nobody. Same channel, secret, modes, 24 h dedupe and thread updates as a help request. `index.js` not touched.
+- **Verified.** 130 test files green, four new cases (7a to 7d). Deployed 2026-12-22 16:43 CR, clean boot, `/health` 200.
+- **Not verified.** The first real click.
