@@ -188,5 +188,27 @@ check('6h  a team pause names the client and View as Client, with no call line',
 ]);
 check('6i  no em dash in the new texts', [paused, resumed, teamPaused].some((r) => /—/.test(pr.formatRequest(r))), false);
 
+// ── 7. "Me interesa" on the Plan page (Ron, 2026-12-22)
+const INTEREST = {
+  id: 'interest:9',
+  kind: 'interest',
+  clientName: 'Mind Lift',
+  label: 'Build my sales process (PATEK)',
+  priority: null,
+  excerpt: 'Me interesa que me armen el proceso de venta.',
+  adminUrl: 'https://dash.neurogrowth.io/admin/feedback?view=list',
+  mode: 'live',
+};
+const interest = pr.checkRequest(INTEREST).request;
+check('7a  an interest click is accepted', pr.checkRequest(INTEREST).ok, true);
+check('7b  it tags the team', pr.mentionsTeam(interest), true);
+check('7c  live text tags Ron and the team', pr.formatRequest(interest, { mention: MENTION }), [
+  `<@U05HXGX18H3> ${MENTION} 💡 *Mind Lift* wants to know more, from the Plan page`,
+  'Interested in: Build my sales process (PATEK)',
+  '> Me interesa que me armen el proceso de venta.',
+  '<https://dash.neurogrowth.io/admin/feedback?view=list|Open in admin> · We told them we would write to them. Answer in the portal so they see it there.',
+].join('\n'));
+check('7d  a dry run tags nobody', pr.formatRequest(interest).includes('<@'), false);
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nall portal request checks passed');
