@@ -14,7 +14,7 @@ function fakeDb(tables, calls = []) {
   return {
     from(table) {
       const q = {
-        select() { return q; }, in() { return q; }, gte() { return q; }, order() { return q; }, eq() { return q; }, not() { return q; }, ilike() { return q; },
+        select() { return q; }, in() { return q; }, gte() { return q; }, lte() { return q; }, order() { return q; }, eq() { return q; }, not() { return q; }, ilike() { return q; },
         range(from) { return Promise.resolve(from === 0 ? tables[table] : { data: [], error: null }); },
         then(ok, bad) { calls.push(table); return Promise.resolve(tables[table]).then(ok, bad); },
       };
@@ -168,6 +168,47 @@ t('index.js wires the job: dry by default, the RPC, the cron and its liveness en
   assert.ok(src.includes('SELECT ng_fill_outcome_lost_reason($1::uuid, $2::text, $3::text) AS filled'));
   assert.ok(/cron\.schedule\('0 16 \* \* \*',\s+wrapCronJob\('runLostReasonFill'/.test(src));
   assert.ok(/runLostReasonFill:\s+'0 16 \* \* \*'/.test(src));
+});
+
+t('a call in the slot is the same prospect by name, by a mistyped email, or by company domain', () => {
+  const p = { full_name: 'Lic. Rolando Araya E.', email: 'ana.mora09@gmail.com' };
+  assert.strictEqual(lr.sameProspect(p, { prospect_name: 'lic.rolando araya e.', prospect_email: 'other@yahoo.com' }), 'name');
+  assert.strictEqual(lr.sameProspect(p, { prospect_name: 'Rolando Araya', prospect_email: null }), 'name');
+  assert.strictEqual(lr.sameProspect(p, { prospect_name: 'ana.moras09@gmail.com', prospect_email: 'ana.moras09@gmail.com' }), 'email');
+  assert.strictEqual(lr.sameProspect({ full_name: 'Dojo Costa Rica', email: 'ale@acme-group.com' }, { prospect_name: 'joaquin@acme-group.com', prospect_email: 'joaquin@acme-group.com' }), 'domain');
+});
+
+t('one shared word, a first name alone, or a shared free mail domain is not the same prospect', () => {
+  assert.strictEqual(lr.sameProspect({ full_name: 'Nancy Jimenez', email: 'nancy@gmail.com' }, { prospect_name: 'Mario Jimenez', prospect_email: 'mario@gmail.com' }), null);
+  assert.strictEqual(lr.sameProspect({ full_name: 'Sara', email: '' }, { prospect_name: 'Sara Mora', prospect_email: 'x@y.com' }), null);
+  assert.strictEqual(lr.sameProspect({ full_name: 'Aldo Martinez', email: 'aldo@hotmail.com' }, { prospect_name: 'Allan Blanco', prospect_email: 'allan@hotmail.com' }), null);
+  assert.strictEqual(lr.sameProspect({ full_name: '', email: '' }, { prospect_name: '', prospect_email: '' }), null);
+  assert.strictEqual(lr.sameProspect(null, null), null);
+});
+
+t('two different recordings that qualify in one slot: none is used', () => {
+  const a = { prospect: { full_name: 'Rolando Araya Mora', email: '' } };
+  const one = { fathom_recording_id: 'r1', prospect_name: 'Rolando Araya' };
+  const other = { fathom_recording_id: 'r2', prospect_name: 'Rolando Araya Mora' };
+  assert.strictEqual(lr.pickSlotScores(a, [one, { fathom_recording_id: 'r9', prospect_name: 'Otra Persona' }]).length, 1);
+  assert.deepStrictEqual(lr.pickSlotScores(a, [one, other]), []);
+  assert.deepStrictEqual(lr.pickSlotScores(a, []), []);
+});
+
+t('with no email match, the call scored in the slot under the same name fills the reason', async () => {
+  const a = appt('a1', ''); a.ghl_appointment_id = null; a.prospect.full_name = 'Rolando Araya Mora';
+  const w = world({ outcomes: [outcome('a1')], appts: [a], scores: [score({ prospect_name: 'rolando araya', prospect_email: 'x@yahoo.com' }), score({ fathom_recording_id: 'r7', prospect_name: 'Otra Persona' })], answer: '{"lost_reason":"budget","objection_category":"price"}' });
+  const { tally } = await lr.run(w.deps, { dryRun: false, now: NOW });
+  assert.strictEqual(tally.filled, 1);
+  assert.strictEqual(w.written[0].lostReason, 'budget');
+});
+
+t('with no email match and a stranger in the slot, it is still no call', async () => {
+  const a = appt('a1', ''); a.ghl_appointment_id = null; a.prospect.full_name = 'Rolando Araya Mora';
+  const w = world({ outcomes: [outcome('a1')], appts: [a], scores: [score({ prospect_name: 'Otra Persona', prospect_email: 'x@yahoo.com' })], answer: '{"lost_reason":"budget"}' });
+  const { tally } = await lr.run(w.deps, { dryRun: false, now: NOW });
+  assert.strictEqual(tally.noCall, 1);
+  assert.strictEqual(w.written.length, 0);
 });
 
 const H = 3600 * 1000;
