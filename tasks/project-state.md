@@ -2011,3 +2011,12 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **What changed.** `lib/portalRequest.js`: kind `interest` on `POST /webhook/portal-request`. The post tags Ron and `@fulfillment`, names the company and what they asked about, and says we promised to write back. No priority line. A dry run tags nobody. Same channel, secret, modes, 24 h dedupe and thread updates as a help request. `index.js` not touched.
 - **Verified.** 130 test files green, four new cases (7a to 7d). Deployed 2026-12-22 16:43 CR, clean boot, `/health` 200.
 - **Not verified.** The first real click.
+
+## 2026-12-23: loss reason fill finds REVI calls filed under a different email (#693)
+
+- **Why.** Ron asked whether the losses reported as "no REVI call" really had no recording. Some did: REVI had scored the call in the appointment's own slot under another email (a colleague from the same company, a mistyped address). The fill matched only by prospect email and by the ledger's appointment id.
+- **Change.** `lib/lostReasonFill.js` `loadScores`: when both find nothing, it reads the calls scored from 2 h before to 3 h after `scheduled_start` and keeps the one that is the same prospect (`sameProspect`: two shared name words, an email one or two letters apart, or the same company domain; free mail domains never count). Two recordings that qualify: none is used.
+- **Also true now.** The closer question (#679) is live since 2026-12-21 (`LOST_REASON_ASK_MODE=live`). The first 16:00 cron run of the fill was seen on 2026-12-21: it filled a new outcome by itself.
+- **Tests.** `test/lost-reason-fill.test.js`, 32. Dry run on real data, 160 days: 33 without a reason, 4 would be filled, 29 with no REVI call.
+- **Open.** The 4 old outcomes are outside the daily 14-day window. They fill with one boot run: `LOST_REASON_FILL_RUN_ONCE=<new token>` and `LOST_REASON_FILL_LOOKBACK_DAYS=160`, then the lookback back to 14. Needs Ron's go.
+- **Not verified.** A real closer question answered with a tap.
