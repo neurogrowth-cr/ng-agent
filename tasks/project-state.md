@@ -2031,3 +2031,13 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Voice notes, seen in the same run log.** Lead voice notes go through the guardian every day since 2026-12-21: up to 4 in a run, 0 failed, the key never rejected, and the transcript checks refused 2 on 12-21 and 2 on 12-23 (counts summed over runs). That closes "the first lead voice note through the guardian is still to see" of the 2026-12-20 entries.
 - **Not verified.** A real lead's price question answered by Max: no run had logged `priceAnswers` at the time of the swap.
 - **Open.** Ron: whether a lead under 1,000 with a business goes to the call, as the pilot's loose gate says, or keeps getting the close (strategy #273, `[confirm]`). The plan's in-call gate (ticket ≥ $1,500) was not touched. `lib/igGuideReplies.js` still has its own check with the "1,500 dólares en adelante" exception. Next read: `priceAnswers`, and the booking rate of the leads who got the range against the 0 of 22 of the 2026-12-16 audit.
+
+## 2026-12-23: no show and canceled as loss reasons (#696, dash #813)
+
+- **Why.** Ron: outcomes marked lost or disqualified for a call that never happened stayed with no reason (5 on 2026-12-23, all with `attended = false`).
+- **No show, by Max.** `lib/lostReasonFill.js` `run`: when REVI has no call and the appointment has `attended = false`, the fill writes `no_show` through the same RPC. No model call, no closer question. A recorded call wins; `attended` null is not a no show. `tally.noShow` counts them and the summary line says "(N as no show)".
+- **Closer question.** Two more options: did not show (door) and canceled the call (wastebasket). The portal stores no cancellation, so only the closer can say it. The model is never offered either value.
+- **The old slot run (#693)** ran on 2026-12-23 with Ron's approval: 4 old outcomes filled, lookback back at 14.
+- **Depends on.** Dash migration `20261223120000_ng_fill_outcome_lost_reason_no_show.sql` (merged in dash #813, applied only on Ron's go). Until then the `no_show` write is refused, counted as failed, not marked, retried daily.
+- **Tests.** `test/lost-reason-fill.test.js`, 37. Dry run, 160 days: 29 without a reason, 5 would be filled as no show, 24 with no REVI call.
+- **Open.** Ron's go for the migration; then one boot run with lookback 160 for the 5 old rows (they sit outside the 14-day window).
