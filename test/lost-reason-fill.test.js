@@ -50,7 +50,7 @@ t('only lost and disqualified rows with no reason need one', () => {
 });
 
 t('the reasons are the dash picklist, minus what a call cannot show', () => {
-  const dash = ['budget', 'timing', 'chose_competitor', 'no_decision', 'not_qualified', 'priority_shift', 'no_response', 'ghosted', 'other'];
+  const dash = ['budget', 'timing', 'chose_competitor', 'no_decision', 'not_qualified', 'priority_shift', 'no_response', 'ghosted', 'no_show', 'canceled', 'other'];
   for (const r of lr.LOST_REASONS) assert.ok(dash.includes(r), r);
   assert.ok(!lr.LOST_REASONS.includes('no_response') && !lr.LOST_REASONS.includes('ghosted'));
 });
@@ -211,6 +211,60 @@ t('with no email match and a stranger in the slot, it is still no call', async (
   assert.strictEqual(w.written.length, 0);
 });
 
+t('a lost outcome on an appointment marked not attended is filled as no show, with no model call', async () => {
+  const a = appt('a1'); a.attended = false;
+  let asked = 0;
+  const w = world({ outcomes: [outcome('a1', { outcome: 'disqualified' })], appts: [a], scores: [], answer: () => { asked += 1; return '{}'; } });
+  const { tally, items } = await lr.run(w.deps, { dryRun: false, now: NOW });
+  assert.deepStrictEqual(w.written, [{ appointmentId: 'a1', lostReason: 'no_show', objection: null }]);
+  assert.strictEqual(asked, 0);
+  assert.strictEqual(tally.filled, 1);
+  assert.strictEqual(tally.noShow, 1);
+  assert.strictEqual(items[0].status, 'filled');
+  assert.strictEqual(w.saved[0][0], 'lost-reason:a1');
+  assert.strictEqual(lr.pickAsks(items, { now: NOW, slackIdFor: () => 'U1' }).asks.length, 0);
+});
+
+t('a dry run writes nothing for a no show', async () => {
+  const a = appt('a1'); a.attended = false;
+  const w = world({ outcomes: [outcome('a1')], appts: [a], scores: [], answer: '' });
+  const { tally, items } = await lr.run(w.deps, { dryRun: true, now: NOW });
+  assert.strictEqual(w.written.length, 0);
+  assert.strictEqual(w.saved.length, 0);
+  assert.strictEqual(items[0].status, 'would_fill');
+  assert.ok(lr.summaryLine(tally, true).includes('1 would be filled (1 as no show)'));
+});
+
+t('a recorded call beats the not-attended mark, and unknown attendance is not a no show', async () => {
+  const a = appt('a1'); a.attended = false;
+  const w = world({ outcomes: [outcome('a1')], appts: [a], scores: [score()], answer: '{"lost_reason":"budget"}' });
+  await lr.run(w.deps, { dryRun: false, now: NOW });
+  assert.strictEqual(w.written[0].lostReason, 'budget');
+  for (const attended of [null, true, undefined]) {
+    const b = appt('b1'); b.attended = attended;
+    const w2 = world({ outcomes: [outcome('b1')], appts: [b], scores: [], answer: '' });
+    const r = await lr.run(w2.deps, { dryRun: false, now: NOW });
+    assert.strictEqual(r.tally.noCall, 1);
+    assert.strictEqual(w2.written.length, 0);
+  }
+});
+
+t('a failed no-show write is not marked, so the next run tries again', async () => {
+  const a = appt('a1'); a.attended = false;
+  const w = world({ outcomes: [outcome('a1')], appts: [a], scores: [], answer: '' });
+  w.deps.write = async () => ({ ok: false, message: 'lost reason "no_show" is not allowed' });
+  const { tally } = await lr.run(w.deps, { dryRun: false, now: NOW });
+  assert.strictEqual(tally.failed, 1);
+  assert.strictEqual(w.saved.length, 0);
+});
+
+t('the model is never offered no show or canceled; the closer is', () => {
+  assert.ok(!lr.LOST_REASONS.includes('no_show') && !lr.LOST_REASONS.includes('canceled'));
+  assert.strictEqual(lr.parseAnswer('{"lost_reason":"no_show"}').ok, false);
+  assert.strictEqual(lr.askOptionForEmoji('door').reason, 'no_show');
+  assert.strictEqual(lr.askOptionForEmoji('wastebasket').reason, 'canceled');
+});
+
 const H = 3600 * 1000;
 const askItem = (id, extra = {}) => ({ appointmentId: id, outcome: 'lost', status: 'no_call', outcomeAt: new Date(NOW - 48 * H).toISOString(), closerId: 'closer@x.io', prospectName: 'Ana', callAt: '2026-12-17T16:00:00Z', ...extra });
 const slackIdFor = (id) => (id === 'closer@x.io' ? 'U1' : null);
@@ -258,7 +312,7 @@ t('the question names the prospect, says why Max asks, and lists every option', 
 });
 
 t('every option is a reason the portal accepts, on an emoji no other route uses', () => {
-  const portal = ['budget', 'timing', 'chose_competitor', 'no_decision', 'not_qualified', 'priority_shift', 'no_response', 'ghosted', 'other'];
+  const portal = ['budget', 'timing', 'chose_competitor', 'no_decision', 'not_qualified', 'priority_shift', 'no_response', 'ghosted', 'no_show', 'canceled', 'other'];
   const taken = ['white_check_mark', 'x', 'no_entry', 'no_entry_sign', 'negative_squared_cross_mark', 'zzz', 'hourglass', 'hourglass_flowing_sand', 'page_facing_up', 'ghost', 'no_good', 'thumbsdown', 'telephone_receiver'];
   for (const o of lr.ASK_OPTIONS) {
     assert.ok(portal.includes(o.reason), o.reason);
