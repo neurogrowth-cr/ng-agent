@@ -736,7 +736,7 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   check('index: the validator gets the FAQ in force and whether the lead asked', /validateDraft\(parsed\.draft, \{[^}]*faq: GUARDIAN_FAQ, priceAsked: action\.price === true \}\)/.test(SRC3), true);
   check('index: the second read is told when price by chat is on, and gets the FAQ in force', /buildReviewPrompt\(\{ thread, draft, contactName, channel, priceOn: GUARDIAN_PRICE_BY_CHAT, faq: GUARDIAN_FAQ \}\)/.test(SRC3), true);
   check('index: the stored verdict keeps the flag', /faqCovered: cls\.faqCovered, priceQuestion: cls\.priceQuestion, reason_es/.test(SRC3), true);
-  check('index: each run logs the switch and the price questions it took', [/priceByChat: GUARDIAN_PRICE_BY_CHAT \}/.test(SRC3), /if \(action\.price\) \{ out\.price = true; stats\.priceAnswers/.test(SRC3)], [true, true]);
+  check('index: each run logs the switch and the price questions it took', [/priceByChat: GUARDIAN_PRICE_BY_CHAT, closeRules: GUARDIAN_CLOSE_RULES \}/.test(SRC3), /if \(action\.price\) \{ out\.price = true; stats\.priceAnswers/.test(SRC3)], [true, true]);
 }
 
 // ── The second read knows the qualifying rules (Ron, 2026-12-24) ────────────
@@ -768,6 +768,8 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   check('second read: a FAQ with no such section leaves the prompt as it was', [pg.buildReviewPrompt({ ...base, faq: '**Cuánto cuesta?**\nDepende.' }).system === without.system, /REGLAS DE CALIFICACIÓN/.test(without.system), /Calificación y cierre/.test(without.system)], [true, false, false]);
   check('second read: only the qualifying section goes in, not the rest of the FAQ', [withRules.system.includes('Un sistema en su LinkedIn.'), withRules.system.includes('Preguntas frecuentes')], [false, false]);
   check('second read: the price rule and the qualifying rules can both be on', (() => { const s = pg.buildReviewPrompt({ ...base, faq: FAQ_Q, priceOn: true }).system; return [s.includes('rango aprobado'), s.includes(QUAL)]; })(), [true, true]);
+  const SRC4 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  check('index: each run logs whether the second read has the qualifying rules', [/const GUARDIAN_CLOSE_RULES = !!guardian\.qualificationRules\(GUARDIAN_FAQ\);/.test(SRC4), /closeRules: GUARDIAN_CLOSE_RULES \}/.test(SRC4)], [true, true]);
   check('second read: the chat and the draft still go in the user turn', [withRules.user.includes('cobro 400 dólares por logo'), withRules.user.includes('hoy no es su caso'), withRules.user === without.user], [true, true, true]);
 }
 
