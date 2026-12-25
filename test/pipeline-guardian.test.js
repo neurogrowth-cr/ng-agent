@@ -734,9 +734,41 @@ check('slack markup is unwrapped', pg.unSlack(`<${pg.APPROVED_URLS.booking}|agen
   check('index: the switch is read from the FAQ in force', /const GUARDIAN_PRICE_BY_CHAT = guardian\.priceByChat\(GUARDIAN_FAQ\);/.test(SRC3), true);
   check('index: the decision gets the classifier flag and the switch', /priceQuestion: cls\.priceQuestion, priceInFaq: GUARDIAN_PRICE_BY_CHAT/.test(SRC3), true);
   check('index: the validator gets the FAQ in force and whether the lead asked', /validateDraft\(parsed\.draft, \{[^}]*faq: GUARDIAN_FAQ, priceAsked: action\.price === true \}\)/.test(SRC3), true);
-  check('index: the second read is told when price by chat is on', /buildReviewPrompt\(\{ thread, draft, contactName, channel, priceOn: GUARDIAN_PRICE_BY_CHAT \}\)/.test(SRC3), true);
+  check('index: the second read is told when price by chat is on, and gets the FAQ in force', /buildReviewPrompt\(\{ thread, draft, contactName, channel, priceOn: GUARDIAN_PRICE_BY_CHAT, faq: GUARDIAN_FAQ \}\)/.test(SRC3), true);
   check('index: the stored verdict keeps the flag', /faqCovered: cls\.faqCovered, priceQuestion: cls\.priceQuestion, reason_es/.test(SRC3), true);
   check('index: each run logs the switch and the price questions it took', [/priceByChat: GUARDIAN_PRICE_BY_CHAT \}/.test(SRC3), /if \(action\.price\) \{ out\.price = true; stats\.priceAnswers/.test(SRC3)], [true, true]);
+}
+
+// ── The second read knows the qualifying rules (Ron, 2026-12-24) ────────────
+// The honest close goes out on Max's own only if the second read passes it, and
+// the second read doubted every close because it never saw the rules. It now
+// reads the "Calificación" section of the FAQ in force. Made-up FAQ text.
+{
+  const QUAL = [
+    '1. A quién le vende: empresas o personas.',
+    '2. Qué vende y cuánto cobra por cliente. Califica desde 1,000 dólares por cliente. Quien cobra entre 600 y 1,000 también va a la llamada.',
+    'Solo si cobra menos de 600 por cliente, o no tiene oferta ni clientes: honesto y corto. "Le soy honesto: esto funciona para servicios de 1,000 dólares en adelante y hoy no es su caso."',
+  ].join('\n');
+  const FAQ_Q = `# FAQ\n\n## Qué hacemos\nUn sistema en su LinkedIn.\n\n## Calificación (lo que el guardián quiere saber antes de proponer llamada)\n${QUAL}\n\n## Preguntas frecuentes\n**Cuánto cuesta?**\nDepende.`;
+  check('qualification: the section body, without its heading, up to the next heading', pg.qualificationRules(FAQ_Q), QUAL);
+  check('qualification: the last section runs to the end, accent or not', pg.qualificationRules(`## Calificacion\r\n${QUAL}\r\n`), QUAL);
+  check('qualification: no section, nothing', [pg.qualificationRules('**Cuánto cuesta?**\nDepende.'), pg.qualificationRules(''), pg.qualificationRules(null), pg.qualificationRules('La calificación se ve en la llamada.')], ['', '', '', '']);
+  const base = { thread: 'PROSPECTO: cobro 400 dólares por logo', draft: 'Le soy honesto: hoy no es su caso.', contactName: 'Sara', channel: 'whatsapp' };
+  const withRules = pg.buildReviewPrompt({ ...base, faq: FAQ_Q });
+  const without = pg.buildReviewPrompt(base);
+  check('second read: with the section it gets the rules and when a close is right', [withRules.system.includes(QUAL), withRules.system.includes('es correcto SOLO si el prospecto mismo dijo'), withRules.system.includes('no exija completar la lista de calificación')], [true, true, true]);
+  check('second read: the quoted close is approved with the amount it states, even if the cut is another one', withRules.system.includes('está aprobada con la cifra que dice, aunque esa cifra no sea la del corte'), true);
+  // Live check 2026-12-24: without this the reviewer put a lead at 550 "in the band of 600 to 1,000".
+  check('second read: it writes the amount and the cut down and compares them before judging a close', withRules.system.includes('anote en ya_sabemos el monto que dijo el prospecto y el corte de la regla, y compare los dos números'), true);
+  // Live check 2026-12-24: with an amount in colones the reviewer converted it itself and let a close through once in three.
+  check('second read: an amount in another currency is never converted, a close on it waits for a person', withRules.system.includes('Si el monto no está en dólares, no lo convierta usted: un cierre apoyado en un monto en otra moneda siempre se marca contexto'), true);
+  check('second read: the code names no amount of its own, the FAQ is the only place', /\b(600|1,000|1,500)\b/.test(withRules.system.replace(QUAL, '')), false);
+  check('second read: a close with no stated price, or a floor told to someone who goes to the call, is an error', [withRules.system.includes('Si el prospecto no dijo cuánto cobra'), withRules.system.includes('cerrar es un error: marque contexto'), withRules.system.includes('por debajo de algún mínimo')], [true, true, true]);
+  check('second read: the rules sit before the four questions', withRules.system.indexOf('REGLAS DE CALIFICACIÓN (aprobadas') > 0 && withRules.system.indexOf('REGLAS DE CALIFICACIÓN (aprobadas') < withRules.system.indexOf('Responda cuatro preguntas'), true);
+  check('second read: a FAQ with no such section leaves the prompt as it was', [pg.buildReviewPrompt({ ...base, faq: '**Cuánto cuesta?**\nDepende.' }).system === without.system, /REGLAS DE CALIFICACIÓN/.test(without.system), /Calificación y cierre/.test(without.system)], [true, false, false]);
+  check('second read: only the qualifying section goes in, not the rest of the FAQ', [withRules.system.includes('Un sistema en su LinkedIn.'), withRules.system.includes('Preguntas frecuentes')], [false, false]);
+  check('second read: the price rule and the qualifying rules can both be on', (() => { const s = pg.buildReviewPrompt({ ...base, faq: FAQ_Q, priceOn: true }).system; return [s.includes('rango aprobado'), s.includes(QUAL)]; })(), [true, true]);
+  check('second read: the chat and the draft still go in the user turn', [withRules.user.includes('cobro 400 dólares por logo'), withRules.user.includes('hoy no es su caso'), withRules.user === without.user], [true, true, true]);
 }
 
 if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
