@@ -24773,6 +24773,10 @@ const GUARDIAN_FAQ = String(process.env.GUARDIAN_FAQ || '').trim() || guardian.D
 // Price by chat (Ron, 2026-12-18) is on when the FAQ in force carries the
 // approved range. A GUARDIAN_FAQ without it keeps price questions with the setter.
 const GUARDIAN_PRICE_BY_CHAT = guardian.priceByChat(GUARDIAN_FAQ);
+// True when the FAQ in force has a "Calificación" section, which is what lets
+// the second read pass an honest close (2026-12-24). Logged with every run: a
+// FAQ edit that drops the heading turns that off without any error.
+const GUARDIAN_CLOSE_RULES = !!guardian.qualificationRules(GUARDIAN_FAQ);
 const GUARDIAN_EMAIL_SUBJECT = process.env.GUARDIAN_EMAIL_SUBJECT || 'Seguimiento de NeuroGrowth';
 const _guardianThreadCache = new Map();  // conversationId → { lastMessageDate, messages }
 const _guardianVerdictCache = new Map(); // newest inbound message id → classification
@@ -25120,7 +25124,7 @@ async function runGuardianCheck(correlationId) {
   if (!guardianActive()) return;
   const mode = guardianMode();
   const now = Date.now();
-  const stats = { mode, cards: 0, waiting: 0, silentCandidates: 0, silentRead: 0, leadsRead: 0, classified: 0, drafted: 0, signals: 0, stops: 0, skips: {}, failures: 0, capHit: false, dayCapHit: false, priceByChat: GUARDIAN_PRICE_BY_CHAT };
+  const stats = { mode, cards: 0, waiting: 0, silentCandidates: 0, silentRead: 0, leadsRead: 0, classified: 0, drafted: 0, signals: 0, stops: 0, skips: {}, failures: 0, capHit: false, dayCapHit: false, priceByChat: GUARDIAN_PRICE_BY_CHAT, closeRules: GUARDIAN_CLOSE_RULES };
   try {
     await guardianRun(now, mode, stats, correlationId);
     await guardianFailureState(false);
