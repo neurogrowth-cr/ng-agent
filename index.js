@@ -24845,11 +24845,13 @@ async function guardianFreeSlotLabels(now = Date.now()) {
 // Second read (Ron, 2026-11-19): a separate call re-reads the whole chat and
 // the draft. Never throws: a failed review is a doubt, so nothing goes out alone.
 async function guardianReview({ thread, draft, contactName, channel }, correlationId) {
-  const { system, user } = guardian.buildReviewPrompt({ thread, draft, contactName, channel, priceOn: GUARDIAN_PRICE_BY_CHAT });
+  const { system, user } = guardian.buildReviewPrompt({ thread, draft, contactName, channel, priceOn: GUARDIAN_PRICE_BY_CHAT, faq: GUARDIAN_FAQ });
   try {
     const t0 = Date.now();
+    // 900, not 500: with the qualifying rules the reviewer sometimes reasons in
+    // prose before the JSON, and a cut answer cannot be read (a doubt, live check 2026-12-24).
     const res = await anthropic.messages.create({
-      model: MODEL_AGENT, max_tokens: 500, thinking: THINKING_OFF,
+      model: MODEL_AGENT, max_tokens: 900, thinking: THINKING_OFF,
       system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content: user }],
     });
