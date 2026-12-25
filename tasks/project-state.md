@@ -2053,3 +2053,11 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Price by chat, first day.** 54 guardian runs from the swap of 2026-12-23 to 2026-12-24 15:01 CR, none with a price answer: no real lead has asked the price yet.
 - **Not verified.** A real lead in the 600 to 1,000 band going through Max; a real price answer.
 - **Open.** The plan's in-call gate still says ticket ≥ $1,500 (§10.2), so a lead between 600 and 1,500 reaches a call whose gate says 1,500. `lib/igGuideReplies.js` still has its own check with "1,500 dólares en adelante".
+
+## 2026-12-24: Instagram DM ad webhook switched on, first real lead not captured (#699)
+
+- 2026-12-23: Meta app published, `instagram_manage_messages` added, `META_APP_SECRET` and `META_IG_VERIFY_TOKEN` set on ng-pm-MAX, Instagram webhook pointed at `/webhook/meta-instagram`, the Instagram account subscribed to `messages`. Meta's dashboard test was accepted (valid signature).
+- 2026-12-24: one paid Instagram DM lead reached GHL with its ad id about 3.5 hours after the subscription; Max stored no `ig-ad:` row. Unknown whether Meta delivered the event.
+- #699 adds a counts-only log line per accepted webhook (`Instagram webhook received: object= events= ad_referrals=`), no ids and no text, to tell "not delivered" from "delivered without an ad".
+- Leading hypothesis, unconfirmed: the permission has standard access only, and Meta sends real message webhooks only for senders with a role on the app until App Review grants advanced access (business verification is pending since July 2026).
+- GHL kept receiving Instagram messages after the second subscription.
