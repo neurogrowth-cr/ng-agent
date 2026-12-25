@@ -19551,7 +19551,12 @@ function handleMetaInstagramWebhook(req, res, query) {
     // Meta retries anything but a fast 200, so answer first and store after.
     res.writeHead(200); res.end('ok');
     try {
-      const referrals = igAdReferral.extractAdReferrals(JSON.parse(raw.toString('utf8')));
+      const payload = JSON.parse(raw.toString('utf8'));
+      const referrals = igAdReferral.extractAdReferrals(payload);
+      // Counts only, never ids or text: tells "Meta did not deliver" apart
+      // from "delivered without an ad" when a lead is missing (2026-12-24).
+      const events = (payload.entry || []).reduce((n, e) => n + ((e && e.messaging) || []).length, 0);
+      console.log(`Instagram webhook received: object=${String(payload.object).slice(0, 20)} events=${events} ad_referrals=${referrals.length}`);
       for (const r of referrals) {
         const key = igAdReferral.knowledgeKey(r.igUserId);
         const { data: existing, error } = await supabase.from('agent_knowledge').select('key').eq('key', key).limit(1);
