@@ -2085,3 +2085,12 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Env.** `MONTHLY_API_BUDGET_USD` 150 to 200 on `ng-pm-MAX` (Ron's yes, 2026-12-26), equal to the Console limit. `API_BUDGET_UNLOGGED_PAD` is not set, so 1.6 applies.
 - **Verified.** 130 test files green; `test/kai-health-watch.test.js` 232 checks, with the real outage replayed every 15 minutes for 42 hours: 1 alert, 7 reminders, 0 recoveries, then a recovery on the first model call that works. Deploy `78cdad6` SUCCESS, then a clean boot after the variable change with the watch registered.
 - **Not done.** Max does not record its own failed model calls, so the limit alert comes from Kai's failures only. The alerted flag is in memory: after a restart in an open outage the first alert posts as new. No escalation to a second person or channel when an alert goes unanswered. The recipe `~/automations/ops/recipes/kai-health-watch.md` still describes the old one-hour recovery.
+
+## 2026-12-26: the agent loop caches its static prefix for 5 minutes, not 1 hour (#706)
+
+- **Change.** `callClaude` writes the tool definitions and block 1 of the system prompt (about 17K tokens) to the 5-minute cache. `lib/icmCache.js` `staticCacheControl()` decides; `ICM_STATIC_CACHE_TTL=1h` on `ng-pm-MAX` brings the hour back with no deploy. The rolling 5-minute tail on the messages is unchanged. Merge `0df57e05`.
+- **Why.** A 1-hour write bills at 2x the input price, a 5-minute write at 1.25x, a read at 0.1x. In the 30 days to 2026-12-26, 90 of 95 `agent_loop` conversations opened with a full write and no read (median gap to the previous one 8.5 hours); `agent_first_look` 18 of 19, `alert_first_look` 14 of 16. The reads are the next tool rounds of the same loop, seconds apart.
+- **Size.** About 2.0M tokens a month written at the 1-hour rate; roughly USD 4.50 a month less on Sonnet 4.6. Not checked against an invoice.
+- **Left alone.** The guardian drafter and suggester already use the 5-minute cache and come out ahead.
+- **Not done.** `ICM_MODEL_RATES` and dash `src/lib/llm/pricing.ts` bill every cache write at the 1-hour rate, so the cost report and Admin > Agents overstate Max's cache writes from now on (before this, they overstated the guardian's). The fix is to log `usage.cache_creation.ephemeral_1h_input_tokens` and price by lifetime in both places.
+- **Verified.** `node --check index.js`, every `test/*.test.js` green with the new `test/icm-cache.test.js`.
