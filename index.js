@@ -1,6 +1,7 @@
 require('dotenv').config();
 const { logActivity, newCorrelationId } = require('./lib/activityLog');
 const leadVolume = require('./lib/leadVolume');
+const icmCache = require('./lib/icmCache');
 const leadPostHeal = require('./lib/leadPostHeal');
 const firstTouchAdLib = require('./lib/firstTouchAd');
 const igAdText = require('./lib/igAdText');
@@ -8764,12 +8765,13 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
 - Never claim an email was sent unless the system DMs the success notification. The tool call alone does not send anything.` : '';
       // injectOfferCatalog wraps the static composition — the catalog token lives in
       // the base prompt, and this is the only place every branch meets.
-      // ICM: block 1 is byte-stable per deploy and carries the cache breakpoint (1h —
-      // hourly crons + all-day DMs sit inside the window); everything volatile
+      // ICM: block 1 is byte-stable per deploy and carries the cache breakpoint (5
+      // minutes since 2026-12-26, see lib/icmCache.js: the hour was almost never
+      // reused and cost 2x to write); everything volatile
       // (timestamp, lessons, per-call appends) lives below it, where changes are free.
       const staticSystem = injectOfferCatalog((userId ? buildRoleSystemPrompt(userId) : SYSTEM_PROMPT) + emailProxyGuidance);
       const fullSystemPrompt = [
-        { type: 'text', text: staticSystem, cache_control: { type: 'ephemeral', ttl: '1h' } },
+        { type: 'text', text: staticSystem, cache_control: icmCache.staticCacheControl() },
         { type: 'text', text: timeContext + lessonBlock + (interactive ? sendClaim.HONESTY_RULE : '') + (opts.systemAppend || '') },
       ];
 
@@ -8785,7 +8787,7 @@ EMAIL PROXY (when a setter/closer asks you to send an email on their behalf):
       if (opts.finalTool) TOOLS.push(opts.finalTool);
       // ICM: breakpoint on the last tool definition — tools render before system in
       // the cache hierarchy, so this caches the whole tools array for every variant.
-      const toolsForRequest = TOOLS.map((t, i) => i === TOOLS.length - 1 ? { ...t, cache_control: { type: 'ephemeral', ttl: '1h' } } : t);
+      const toolsForRequest = TOOLS.map((t, i) => i === TOOLS.length - 1 ? { ...t, cache_control: icmCache.staticCacheControl() } : t);
 
       // ── Tool dispatcher — shared across initial and all follow-up rounds ──────
       async function dispatchTool(toolUse) {
