@@ -15907,14 +15907,15 @@ cron.schedule('45 7 * * 3', wrapCronJob('runIcmCostReport', async (c) => { await
 
 // API budget headroom alert. Zero LLM calls. Sums month-to-date spend from the
 // same usage tables as the cost report, pads it for spend those tables miss
-// (Sep 2026: the tables caught ~80% of the Console total, so default pad 1.25), and alerts
+// (Sep 2026: the tables caught ~80% of the Console total; Dec 2026 only 63% when the
+// Console limit was hit, so default pad 1.6; the numbers are in the PR), and alerts
 // Ron + #ng-pm-agent once per threshold per month. Unset MONTHLY_API_BUDGET_USD
 // = disabled. Recipe criteria: silent below 60%; each threshold posts at most
 // once a month; an unreachable source is named in the alert, never skipped.
 async function runApiBudgetCheck(correlationId) {
   const budget = Number(process.env.MONTHLY_API_BUDGET_USD || 0);
   if (!(budget > 0)) { console.log('API budget check: MONTHLY_API_BUDGET_USD not set, skipping'); return; }
-  const pad = Number(process.env.API_BUDGET_UNLOGGED_PAD || 1.25);
+  const pad = Number(process.env.API_BUDGET_UNLOGGED_PAD || 1.6);
   const now = new Date();
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
   const parts = [];
@@ -15999,7 +16000,7 @@ async function runDailySpendPost(correlationId) {
   // Month to date matches runApiBudgetCheck: UTC month, same pad.
   let mtd = null;
   try {
-    const pad = Number(process.env.API_BUDGET_UNLOGGED_PAD || 1.25);
+    const pad = Number(process.env.API_BUDGET_UNLOGGED_PAD || 1.6);
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
     const rows = [
       ...(await icmAgentAggregates('max', monthStart, now.toISOString())),
@@ -20977,14 +20978,20 @@ async function checkKaiHealth() {
   }
 
   const results = kaiHealth.evaluateKaiChecks({ health, snapshot, snapshotError, now, spool });
-  const { state, alerts, recoveries } = kaiHealth.stepKaiWatch(kaiWatchState, results, now, { blind: !snapshot });
+  const { state, alerts, recoveries, expired } = kaiHealth.stepKaiWatch(kaiWatchState, results, now, { blind: !snapshot });
   kaiWatchState = state;
+  // Dropped with no proof either way: logged, never posted as a recovery.
+  for (const e of expired) console.log(`[kai-health] ${e.id} dropped after 24h with no new failure and no success seen (no recovery posted)`);
 
   for (const r of results) {
     if (r.failing) console.warn(`[kai-health] ${r.id} failing (streak ${state[r.id]?.streak || 0}/${r.needed}): ${r.reason}`);
   }
   for (const a of alerts) await postKaiWatch(kaiHealth.formatKaiAlert(a, RON_SLACK_ID));
   for (const r of recoveries) await postKaiWatch(kaiHealth.formatKaiRecovery(r));
+  // Anthropic told Kai the Console limit is reached: that is the 100% budget
+  // alert, whatever the estimate says.
+  const limitHit = alerts.find((a) => a.id === 'errors:usage_limit');
+  if (limitHit) await postApiLimitReached(limitHit, now);
 
   if (spool) {
     const notice = kaiHealth.spoolNotice(kaiSpoolHolding, spool.rows, now);
@@ -20993,6 +21000,27 @@ async function checkKaiHealth() {
   }
   // An unreadable spool counts as holding: parked events must not read as a silent workspace.
   await checkProspWorkspaceQuiet(now, spool ? spool.rows.length : 1);
+}
+
+// Once a month, to Ron and the agent channel like the estimate-based API
+// BUDGET alert, and under the same dedup key at 100%, so the two never both
+// post the top threshold. Never throws: the Kai alert itself already went out.
+async function postApiLimitReached(alert, now) {
+  try {
+    const month = now.toISOString().slice(0, 7);
+    const dedupKey = `api-budget-alert:${month}`;
+    const { data: prior, error } = await supabase.from('agent_knowledge').select('value').eq('key', dedupKey).limit(1);
+    if (error) throw new Error(error.message);
+    if (prior && prior.length && Number(prior[0].value) >= 1) return;
+    const text = kaiHealth.formatApiLimitReached({
+      month, firstFailureAt: alert.firstFailureAt, count: alert.count, regainAt: alert.regainAt, usageUrl: AGENTS_USAGE_URL,
+    });
+    await slack.client.chat.postMessage({ channel: AGENT_CHANNEL, text });
+    await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text });
+    await upsertKnowledge('process', dedupKey, '1', 'api-budget-alert');
+  } catch (err) {
+    console.error('[kai-health] API limit reached alert failed:', err.message);
+  }
 }
 
 async function runKaiHealthDigest() {

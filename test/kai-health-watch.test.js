@@ -28,7 +28,8 @@ const USAGE_LIMIT_ROW = {
   id: 'l1', event: 'error', created_at: '2026-09-16T15:02:00Z', client_name: 'Buena Vista Solutions',
   error: '400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2026-10-01 at 00:00 UTC."}}',
 };
-const SLACK_ROW = { id: 'l2', event: 'error', created_at: '2026-09-14T15:00:00Z', client_name: 'Ripple Effect | Mario Cardona ', error: 'An API error occurred: channel_not_found' };
+// The real row is from 2026-09-14; dated an hour before T0 here because a one-off error only counts for 24 hours.
+const SLACK_ROW = { id: 'l2', event: 'error', created_at: '2026-09-23T15:00:00Z', client_name: 'Ripple Effect | Mario Cardona ', error: 'An API error occurred: channel_not_found' };
 
 const failingIds = (results) => results.filter((r) => r.failing).map((r) => r.id).sort();
 function poll(state, { health = { ok: true }, snapshot = HEALTHY, snapshotError = null, now = T0 } = {}) {
@@ -75,12 +76,95 @@ check('2f  Tue 19:30 CR is outside (the old false alarms fired 18:45 to 19:45)',
   const r3 = poll(r2.state, { snapshot: { ...HEALTHY, errors: [USAGE_LIMIT_ROW] }, now: at(6 * 60) });
   check('4g  repeats after 6h, marked as repeat', r3.alerts.map((a) => a.repeat), [true]);
 
-  // Errors stop: the class vanishes from the results, so it recovers once.
-  const r4 = poll(r3.state, { now: at(6 * 60 + 15) });
-  check('4h  recovery posted', r4.recoveries.map((x) => x.id), ['errors:usage_limit']);
-  check('4i  recovery copy', kai.formatKaiRecovery(r4.recoveries[0]).startsWith('✅'), true);
-  const r5 = poll(r4.state, { now: at(6 * 60 + 30) });
-  check('4j  recovery posted only once', r5.recoveries.length, 0);
+  // A quiet hour is not a recovery (Ron, 2026-12-26). The failure is still the
+  // newest thing Kai did with the model, so the alert stays open and silent.
+  const r4 = poll(r3.state, { snapshot: { ...HEALTHY, errors: [USAGE_LIMIT_ROW] }, now: at(6 * 60 + 15) });
+  check('4h  quiet poll: no recovery, no new alert', [r4.recoveries.length, r4.alerts.length], [0, 0]);
+  check('4i  alert still open', Boolean(r4.state['errors:usage_limit'] && r4.state['errors:usage_limit'].alerted), true);
+
+  // A model call that worked after the last failure closes it, with the proof in the message.
+  const worked = { ...HEALTHY, errors: [USAGE_LIMIT_ROW], successes: { events: {}, kaiModelOkAt: '2026-09-23T22:20:00Z' } };
+  const r5 = poll(r4.state, { snapshot: worked, now: at(6 * 60 + 30) });
+  check('4j  recovery posted on evidence', r5.recoveries.map((x) => x.id), ['errors:usage_limit']);
+  const recovery = kai.formatKaiRecovery(r5.recoveries[0]);
+  check('4k  recovery says what proved it', /^✅/.test(recovery) && /model call worked at Sep 23, 4:20 PM CR, after the last failure/.test(recovery), true);
+  check('4l  no em dash in recovery copy', recovery.includes('—'), false);
+  const r6 = poll(r5.state, { snapshot: worked, now: at(6 * 60 + 45) });
+  check('4m  recovery posted only once', [r6.recoveries.length, r6.alerts.length], [0, 0]);
+}
+
+// ── 4x. The 2026-12-24 to 12-26 outage: 29 failures over 42 hours with quiet
+// hours in between. One alert, reminders every 6h, never a recovery until a
+// model call works.
+{
+  const ERR = '400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."}}';
+  const failAt = ['2026-12-25T02:56:00Z', '2026-12-25T04:56:00Z', '2026-12-25T12:48:00Z', '2026-12-26T02:33:00Z', '2026-12-26T18:39:00Z'];
+  const rowsUntil = (now) => failAt.filter((t) => Date.parse(t) <= now.getTime())
+    .map((t, i) => ({ id: `o${i}`, event: 'error', created_at: t, client_name: 'Cosiba Inversiones', error: ERR }))
+    .reverse();
+  const lastOk = { events: { intent_classified: '2026-12-25T00:42:30Z' }, kaiModelOkAt: '2026-12-25T00:42:35Z' };
+  let state = {};
+  const posted = { alerts: [], recoveries: [] };
+  // Every 15 minutes from the first failure to just before the fix.
+  for (let now = new Date('2026-12-25T03:00:00Z'); now < new Date('2026-12-26T21:15:00Z'); now = new Date(now.getTime() + 15 * MIN)) {
+    const step = poll(state, { snapshot: { ...HEALTHY, errors: rowsUntil(now), successes: lastOk }, now });
+    state = step.state;
+    posted.alerts.push(...step.alerts.map((a) => ({ ...a, at: now })));
+    posted.recoveries.push(...step.recoveries);
+  }
+  check('4x-a no recovery in 42 hours of outage', posted.recoveries.length, 0);
+  check('4x-b one alert, then a reminder every 6h', posted.alerts.map((a) => a.repeat), [false, true, true, true, true, true, true, true]);
+  check('4x-c reminders are 6h apart', posted.alerts.slice(1).every((a, i) => a.at - posted.alerts[i].at === 6 * 60 * MIN), true);
+  const last = kai.formatKaiAlert(posted.alerts[posted.alerts.length - 1], 'U05HXGX18H3');
+  check('4x-d reminder says how long and how many', /Down since Dec 24, 8:56 PM CR \(42 h\): 5 replies failed/.test(last), true);
+  check('4x-e reminder says when access returns', /access returns Dec 31, 6:00 PM CR/.test(last), true);
+  check('4x-f reminder is marked', /still happening, repeats every 6h/.test(last), true);
+
+  // The limit is raised and Kai's retry probe works at 21:16 UTC.
+  const fixed = { events: lastOk.events, kaiModelOkAt: '2026-12-26T21:16:10Z' };
+  const now = new Date('2026-12-26T21:30:00Z');
+  const step = poll(state, { snapshot: { ...HEALTHY, errors: rowsUntil(now), successes: fixed }, now });
+  check('4x-g recovers on the first model call that works', step.recoveries.map((x) => x.id), ['errors:usage_limit']);
+  check('4x-h state cleared', step.state, {});
+
+  // Nobody raises it: the date Anthropic gave passes.
+  const jan = new Date('2027-01-01T00:05:00Z');
+  const turned = poll(state, { snapshot: { ...HEALTHY, errors: rowsUntil(jan), successes: lastOk }, now: jan });
+  check('4x-i closes when the month turns', turned.recoveries.map((x) => x.id), ['errors:usage_limit']);
+  check('4x-j and says it has not seen a call yet', /No model call has been seen yet/.test(kai.formatKaiRecovery(turned.recoveries[0])), true);
+
+  check('4x-k regain date parsed', kai.usageLimitRegainAt(ERR), Date.parse('2027-01-01T00:00:00Z'));
+  check('4x-l no date, no guess', kai.usageLimitRegainAt('400 usage limits'), 0);
+
+  // The Console limit alert built from the same alert.
+  const first = posted.alerts[0];
+  const limit = kai.formatApiLimitReached({ month: '2026-12', firstFailureAt: first.firstFailureAt, count: first.count, regainAt: first.regainAt, usageUrl: 'https://dash.neurogrowth.io/admin/agents' });
+  check('4x-m limit alert header', limit.startsWith('`API BUDGET` 🚨 Anthropic Console spend limit reached (2026-12)'), true);
+  check('4x-n limit alert facts', /since Dec 24, 8:56 PM CR\. 1 reply has failed so far/.test(limit) && /access returns Dec 31, 6:00 PM CR/.test(limit), true);
+  check('4x-o no em dash in limit alert', limit.includes('—'), false);
+}
+
+// ── 4y. One-off errors: closed by the same step working, never by silence
+{
+  const send = { id: 's1', event: 'send_failed', created_at: '2026-09-23T15:30:00Z', client_name: 'Henry Moya', error: 'Prosp send failed at POST' };
+  let r = poll({}, { snapshot: { ...HEALTHY, errors: [send] } });
+  check('4y-a alerts once', r.alerts.map((a) => a.id), ['errors:prosp_send']);
+  r = poll(r.state, { snapshot: { ...HEALTHY, errors: [send] }, now: at(7 * 60) });
+  check('4y-b no reminder without a new failure', [r.alerts.length, r.recoveries.length], [0, 0]);
+  const again = { ...send, id: 's2', created_at: at(7 * 60 + 10).toISOString() };
+  r = poll(r.state, { snapshot: { ...HEALTHY, errors: [again, send] }, now: at(7 * 60 + 15) });
+  check('4y-c reminds when it happens again', r.alerts.map((a) => [a.id, a.repeat]), [['errors:prosp_send', true]]);
+  check('4y-d reminder wording', /happened again since the last alert/.test(kai.formatKaiAlert(r.alerts[0], null)), true);
+  const sentAfter = { events: { sent: at(8 * 60).toISOString() } };
+  const ok = poll(r.state, { snapshot: { ...HEALTHY, errors: [again, send], successes: sentAfter }, now: at(8 * 60 + 15) });
+  check('4y-e a later send that worked recovers it', ok.recoveries.map((x) => x.id), ['errors:prosp_send']);
+  // No send at all for a day: dropped, and nothing is claimed.
+  const stale = poll(r.state, { snapshot: { ...HEALTHY, errors: [again, send] }, now: at(32 * 60) });
+  check('4y-f aged out: no recovery posted', stale.recoveries.length, 0);
+  check('4y-g aged out: listed as expired and cleared', [stale.expired.map((x) => x.id), stale.state], [['errors:prosp_send'], {}]);
+  // A success for another step proves nothing about this one.
+  const other = poll(r.state, { snapshot: { ...HEALTHY, errors: [again, send], successes: { events: { slack_sent: at(8 * 60).toISOString() } } }, now: at(8 * 60 + 15) });
+  check('4y-h unrelated success does not recover it', other.recoveries.length, 0);
 }
 
 // ── 5. Two error classes at once are two separate alerts
@@ -360,7 +444,17 @@ function digestData({ yesterday, baseline, extra = {} }) {
   const seen = [];
   const pg = { query: async (sql, params) => { seen.push({ sql, params }); return { rows: [{ n: 0, sent: 0, skipped: 0 }] }; } };
   await kai.readKaiSnapshot(pg, T0);
-  check('15a seven queries', seen.length, 7);
+  check('15a nine queries', seen.length, 9);
+  check('15a2 errors and the proof they are over look back 35 days', [kai.SQL.errors, kai.SQL.successEvents, kai.SQL.kaiModelOk].map((q) => seen.find((x) => x.sql === q).params[1]), [35, 35, 35]);
+  check('15a3 proof events asked for by name', seen.find((q) => q.sql === kai.SQL.successEvents).params[2].includes('slack_sent'), true);
+  {
+    // A failed evidence read leaves alerts open; it never blinds the watch.
+    const flaky = { query: async (sql) => { if (sql === kai.SQL.kaiModelOk || sql === kai.SQL.successEvents) throw new Error('permission denied'); return { rows: [] }; } };
+    const warn = console.warn; console.warn = () => {};
+    const snap = await kai.readKaiSnapshot(flaky, T0);
+    console.warn = warn;
+    check('15a4 evidence read failure: snapshot still returned, no proof', snap.successes, { events: {}, kaiModelOkAt: null });
+  }
   check('15b every query gets the poll time', seen.every((q) => q.params[0] === T0.toISOString()), true);
   check('15c Prosp quiet window passed as hours', seen.find((q) => q.sql === kai.SQL.prospEvents).params[1], kai.PROSP_QUIET_HOURS);
   check('15c2 lost-reply lookback passed as hours', seen.find((q) => q.sql === kai.SQL.missedReplies).params[1], kai.KAI_INTAKE_LOOKBACK_HOURS);
