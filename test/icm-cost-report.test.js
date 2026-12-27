@@ -37,6 +37,14 @@ check('1f  sonnet-5 rates are $2/$10/$4/$0.2', (({ in: i, out, write, read }) =>
   { in: 2, out: 10, write: 4, read: 0.2 });
 check('1g  sonnet-4-6 rates unchanged at $3/$15/$6/$0.3', (({ in: i, out, write, read }) => ({ in: i, out, write, read }))(icmRates('claude-sonnet-4-6')),
   { in: 3, out: 15, write: 6, read: 0.3 });
+check('1i  every row has the 5-minute write at 1.25x input',
+  ['claude-sonnet-4-6', 'claude-sonnet-5', 'claude-haiku-4-5', 'claude-haiku-5-5'].every((m) => { const r = icmRates(m); return near(r.write5m, r.in * 1.25); }), true);
+// Cache writes by lifetime (2026-12-27): cw1h is the 1-hour part of cw.
+check('1j  a row that does not say is priced whole at the 1-hour rate', near(icmCostUsd({ model: 'claude-sonnet-4-6', tin: 0, tout: 0, cw: 1e6, cr: 0 }).actual, 6), true);
+check('1k  an all-5-minute write costs 1.25x input', near(icmCostUsd({ model: 'claude-sonnet-4-6', tin: 0, tout: 0, cw: 1e6, cr: 0, cw1h: 0 }).actual, 3.75), true);
+check('1l  a mixed write prices each part at its own rate', near(icmCostUsd({ model: 'claude-sonnet-4-6', tin: 0, tout: 0, cw: 1e6, cr: 0, cw1h: 5e5 }).actual, 3 + 1.875), true);
+check('1m  a 1-hour part larger than the write is capped at the write', near(icmCostUsd({ model: 'claude-sonnet-4-6', tin: 0, tout: 0, cw: 1e6, cr: 0, cw1h: 5e6 }).actual, 6), true);
+check('1n  batch halves the 5-minute write too', near(icmCostUsd({ model: 'claude-sonnet-5', tier: 'batch', tin: 0, tout: 0, cw: 1e6, cr: 0, cw1h: 0 }).actual, 1.25), true);
 check('1h  every row keeps write = 2x input and read = 0.1x input',
   ['claude-sonnet-4-6', 'claude-sonnet-5', 'claude-haiku-4-5', 'claude-haiku-5-5'].every((m) => { const r = icmRates(m); return near(r.write, r.in * 2) && near(r.read, r.in * 0.1); }), true);
 check('1d  unknown model falls back to sonnet rates, not $0', icmRates('claude-opus-9').in, 3);
