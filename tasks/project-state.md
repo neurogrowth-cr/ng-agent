@@ -2094,3 +2094,12 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Left alone.** The guardian drafter and suggester already use the 5-minute cache and come out ahead.
 - **Not done.** `ICM_MODEL_RATES` and dash `src/lib/llm/pricing.ts` bill every cache write at the 1-hour rate, so the cost report and Admin > Agents overstate Max's cache writes from now on (before this, they overstated the guardian's). The fix is to log `usage.cache_creation.ephemeral_1h_input_tokens` and price by lifetime in both places.
 - **Verified.** `node --check index.js`, every `test/*.test.js` green with the new `test/icm-cache.test.js`.
+
+## 2026-12-27: cache writes are priced by their lifetime (#708)
+
+- **Change.** Each `llm_call` row records `metadata.cache_write_1h`, the part of `tokens_cache_write` written to the 1-hour cache, read from `usage.cache_creation` (`lib/icmCache.js` `cacheWriteMetadata`). `ICM_MODEL_RATES` has `write5m` (1.25x input) next to `write` (2x). `icmCostUsd` takes `cw1h`; `icmAgentAggregates` sums it from `metadata`. Merge `ee2eb219`.
+- **Rule for a row that does not say.** The whole write is billed at the 1-hour rate: Max's rows before this deploy, and every REVI and AXON row.
+- **No migration.** `agent_activity.metadata` (jsonb) already existed.
+- **Dash.** #820 reads the same key and prices the same way (`src/lib/llm/pricing.ts` `cacheWrite5m`). The two price tables are still hand-mirrored.
+- **Not done.** REVI (`engine/lib/llmlog.js`) and AXON (`lib/llm-usage.js`) do not log the lifetime. Their 5-minute chat loops wrote about 0.5M tokens in the 30 days to 2026-12-27, under USD 1 of overstatement. AXON's factory and REVI's scorer do write for 1 hour, so they are right as they are.
+- **Verified.** `node --check index.js`, 131 test files green.
