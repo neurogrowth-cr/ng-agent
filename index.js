@@ -184,6 +184,7 @@ function logLlmFromAnthropicResponse(response, durationMs, correlation_id, callS
     tokens_cache_read: response.usage?.cache_read_input_tokens,
     duration_ms: durationMs,
     correlation_id,
+    ...icmCache.cacheWriteMetadata(response.usage),
   });
 }
 
@@ -15644,13 +15645,14 @@ cron.schedule('30 8 * * 1', wrapCronJob('runProvisioningLagCheck', async (c) => 
 const AGENTS_USAGE_URL = 'https://dash.neurogrowth.io/admin/agents';
 const ICM_MODEL_RATES = [
   // USD per 1M tokens; prefix-matched so dated ids resolve (longest prefix wins)
-  { prefix: 'claude-sonnet-4-6', in: 3, out: 15, write: 6, read: 0.3 },
+  // write = 1-hour cache write (2x input), write5m = 5-minute (1.25x input)
+  { prefix: 'claude-sonnet-4-6', in: 3, out: 15, write: 6, write5m: 3.75, read: 0.3 },
   // Sonnet 5 is cheaper than 4.6: $2/$10, 1h cache write 2x, read 0.1x (verified 2026-09-16)
-  { prefix: 'claude-sonnet-5',   in: 2, out: 10, write: 4, read: 0.2 },
-  { prefix: 'claude-haiku-4-5',  in: 1, out: 5,  write: 2, read: 0.1 },
+  { prefix: 'claude-sonnet-5',   in: 2, out: 10, write: 4, write5m: 2.5, read: 0.2 },
+  { prefix: 'claude-haiku-4-5',  in: 1, out: 5,  write: 2, write5m: 1.25, read: 0.1 },
   // Haiku 5.5: $0.10/$0.50 for prompts up to 100K tokens (every Max/Kai/REVI
   // classifier prompt is far below that); 1h write 2x, read 0.1x
-  { prefix: 'claude-haiku-5-5',  in: 0.1, out: 0.5, write: 0.2, read: 0.01 },
+  { prefix: 'claude-haiku-5-5',  in: 0.1, out: 0.5, write: 0.2, write5m: 0.125, read: 0.01 },
 ];
 function icmRates(model) {
   const m = String(model || '').toLowerCase();
@@ -15668,7 +15670,12 @@ function icmCostUsd(row) {
   // the honest "what if uncached" for a batch row is uncached AT batch rates,
   // so the savings ratio stays truthful instead of flattering.
   const tier = String(row.tier || '').toLowerCase() === 'batch' ? 0.5 : 1;
-  const actual = ((row.tin / M) * r.in + (row.tout / M) * r.out + (row.cw / M) * r.write + (row.cr / M) * r.read) * tier;
+  // Cache writes by lifetime: cw1h is the part of cw written to the 1-hour
+  // cache. A row that does not say (older rows, and the agents that do not log
+  // the lifetime yet) is priced whole at the 1-hour rate, the higher one.
+  const cw = row.cw || 0;
+  const cw1h = row.cw1h == null ? cw : Math.min(Math.max(Number(row.cw1h) || 0, 0), cw);
+  const actual = ((row.tin / M) * r.in + (row.tout / M) * r.out + (cw1h / M) * r.write + ((cw - cw1h) / M) * r.write5m + (row.cr / M) * r.read) * tier;
   const uncached = (((row.tin + row.cw + row.cr) / M) * r.in + (row.tout / M) * r.out) * tier;
   return { actual, uncached };
 }
@@ -15790,11 +15797,13 @@ async function icmAgentAggregates(agent, sinceIso, untilIso) {
   const { rows } = await portalPg.query(`
     select coalesce(model, '') as model, coalesce(call_site, 'untagged') as site, count(*)::int as calls,
            coalesce(sum(tokens_in), 0)::bigint as tin, coalesce(sum(tokens_out), 0)::bigint as tout,
-           coalesce(sum(tokens_cache_write), 0)::bigint as cw, coalesce(sum(tokens_cache_read), 0)::bigint as cr
+           coalesce(sum(tokens_cache_write), 0)::bigint as cw, coalesce(sum(tokens_cache_read), 0)::bigint as cr,
+           -- the 1-hour part of cw; a row that does not say counts whole (lib/icmCache.js)
+           coalesce(sum(case when metadata ? 'cache_write_1h' then (metadata->>'cache_write_1h')::bigint else tokens_cache_write end), 0)::bigint as cw1h
       from agent_activity
      where event_type = 'llm_call' and agent = $3 and created_at >= $1 and created_at < $2
      group by 1, 2`, [sinceIso, untilIso, agent]);
-  return rows.map((r) => ({ model: r.model, site: r.site, calls: Number(r.calls), tin: Number(r.tin), tout: Number(r.tout), cw: Number(r.cw), cr: Number(r.cr) }));
+  return rows.map((r) => ({ model: r.model, site: r.site, calls: Number(r.calls), tin: Number(r.tin), tout: Number(r.tout), cw: Number(r.cw), cr: Number(r.cr), cw1h: Number(r.cw1h) }));
 }
 
 async function icmLlmUsageRows(client, sinceIso, untilIso) {
@@ -15895,7 +15904,7 @@ async function runIcmCostReport(correlationId) {
 
   lines.push('');
   lines.push(`FLEET: ${fmtUsd(fleet.actual)} actual vs ${fmtUsd(fleet.uncached)} uncached → ICM saved ${fmtUsd(fleet.uncached - fleet.actual)} this week`);
-  lines.push('_Cache writes billed at the 1h rate everywhere, so savings are understated. Excludes this report (zero LLM calls) and any spend outside the usage tables._');
+  lines.push('_Cache writes by Max are billed by their real lifetime since 2026-12-27; older rows and the other agents at the 1h rate, so their savings are understated. Excludes this report (zero LLM calls) and any spend outside the usage tables._');
   lines.push(`Daily trends per agent: ${AGENTS_USAGE_URL}`);
   if (problems.length) {
     lines.push('');

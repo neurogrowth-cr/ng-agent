@@ -2,7 +2,7 @@
 // Run:  node test/icm-cache.test.js
 const fs = require('fs');
 const path = require('path');
-const { staticCacheControl } = require('../lib/icmCache');
+const { staticCacheControl, cacheWriteMetadata } = require('../lib/icmCache');
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -24,6 +24,14 @@ const loop = SRC.slice(SRC.indexOf('async function callClaude('), SRC.indexOf('a
 check('2a  callClaude was found', loop.length > 500, true);
 check('2b  no hard-coded 1h in the agent loop request', /ttl:\s*'1h'/.test(loop), false);
 check('2c  system and tools both use the shared setting', (loop.match(/cache_control: icmCache\.staticCacheControl\(\)/g) || []).length, 2);
+
+// What a row records about the lifetime of its cache writes.
+check('3a  no usage: the row says nothing', cacheWriteMetadata(undefined), {});
+check('3b  no split from the API: the row says nothing', cacheWriteMetadata({ cache_creation_input_tokens: 500 }), {});
+check('3c  all 5-minute: zero 1-hour tokens', cacheWriteMetadata({ cache_creation: { ephemeral_5m_input_tokens: 16308, ephemeral_1h_input_tokens: 0 } }), { metadata: { cache_write_1h: 0 } });
+check('3d  mixed: the 1-hour part only', cacheWriteMetadata({ cache_creation: { ephemeral_5m_input_tokens: 400, ephemeral_1h_input_tokens: 17000 } }), { metadata: { cache_write_1h: 17000 } });
+check('3e  an empty split object says nothing', cacheWriteMetadata({ cache_creation: {} }), {});
+check('3f  the logger uses it', /\.\.\.icmCache\.cacheWriteMetadata\(response\.usage\)/.test(SRC), true);
 
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nall icm-cache checks passed');
