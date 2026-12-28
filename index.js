@@ -21242,7 +21242,44 @@ async function runAgentEventsShadowDigest() {
   await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text });
 }
 
-cron.schedule('*/5 * * * *', wrapCronJob('pollAgentEvents', async () => { await pollAgentEvents(); }), { timezone: 'America/Costa_Rica' });
+// Agent work orders, shadow recorder (lib/workOrders.js, migration 029; plan of
+// record UPDATE 2026-12-26, build step 2). From AXON's verdict events Max
+// writes the draft_fix order he WOULD have created. It writes only its own
+// table: no Slack, no model call, no agent reads a row. It never throws, so a
+// recorder problem cannot disturb the event poll it rides on.
+// Kill switch: WORK_ORDERS_MODE=off.
+const workOrders = require('./lib/workOrders');
+async function recordWorkOrders() {
+  const mode = workOrders.ordersMode();
+  if (mode === 'off' || agentEvents.eventsMode() === 'off') return;
+  try {
+    const since = new Date(Date.now() - workOrders.VERDICT_LOOKBACK_DAYS * 86400e3).toISOString();
+    const { data: events, error } = await supabase.from('agent_events')
+      .select('id, source, kind, payload')
+      .eq('source', 'axon').eq('kind', 'job_done').eq('payload->>type', workOrders.VERDICT_EVENT_TYPE)
+      .gte('created_at', since).order('created_at', { ascending: true }).limit(500);
+    if (error) throw new Error(`agent_events read: ${error.message}`);
+    const wanted = workOrders.planOrders(events || [], { mode });
+    if (!wanted.rows.length) return;
+    const { data: have, error: hErr } = await supabase.from('agent_work_orders')
+      .select('idempotency_key').in('idempotency_key', wanted.rows.map(r => r.idempotency_key));
+    if (hErr) throw new Error(`agent_work_orders read: ${hErr.message}`);
+    const plan = workOrders.planOrders(events || [], { existingKeys: new Set((have || []).map(r => r.idempotency_key)), mode });
+    if (!plan.rows.length) return;
+    // The unique index is the real guard: a second replica writing the same
+    // order is ignored, never an error.
+    const { error: iErr } = await supabase.from('agent_work_orders')
+      .upsert(plan.rows, { onConflict: 'idempotency_key', ignoreDuplicates: true });
+    if (iErr) throw new Error(`agent_work_orders write: ${iErr.message}`);
+    console.log(`[work-orders] ${workOrders.runLine(plan, mode)}`);
+    logActivity({ event_type: 'work_order', event_source: 'cron', action: 'work_orders_recorded', status: 'ok',
+      output: { mode, recorded: plan.rows.length, verdicts: plan.verdicts, known: plan.known, bad: plan.bad } });
+  } catch (err) {
+    console.error(`[work-orders] recorder failed, nothing written: ${err.message}`);
+  }
+}
+
+cron.schedule('*/5 * * * *', wrapCronJob('pollAgentEvents', async () => { try { await pollAgentEvents(); } finally { await recordWorkOrders(); } }), { timezone: 'America/Costa_Rica' });
 // Weekly silent-agent check (spec section 8, Ron 2026-12-07). Monday 09:10 CR:
 // an agent that reported last week and not once this week is named in
 // #ng-pm-agent. Quiet when nothing went silent. Off with the bus (mode off).
