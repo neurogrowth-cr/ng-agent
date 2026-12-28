@@ -64,5 +64,8 @@ CREATE POLICY agent_work_orders_read   ON agent_work_orders FOR SELECT TO anon, 
 CREATE POLICY agent_work_orders_insert ON agent_work_orders FOR INSERT TO anon, authenticated WITH CHECK (true);
 CREATE POLICY agent_work_orders_update ON agent_work_orders FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true);
 
+-- The project's default privileges still hand new tables more than read,
+-- insert and update (seen when this was applied on 2026-12-27); take the rest back.
+REVOKE DELETE, TRUNCATE, TRIGGER, REFERENCES ON agent_work_orders FROM anon, authenticated;
 GRANT SELECT, INSERT, UPDATE ON agent_work_orders TO anon, authenticated, service_role;
 GRANT USAGE, SELECT ON SEQUENCE agent_work_orders_id_seq TO anon, authenticated, service_role;
