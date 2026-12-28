@@ -35,7 +35,7 @@ function world({ outcomes, appts, scores, answer, markers = new Set() }) {
     portal: fakeDb({ revops_sales_outcomes: { data: outcomes, error: null }, revops_appointments: { data: appts, error: null } }),
     revi: fakeDb({ closer_call_scores: { data: scores, error: null }, call_ledger: { data: [], error: null } }),
     classify: async () => (typeof answer === 'function' ? answer() : answer),
-    hasMarker: async (k) => markers.has(k),
+    hasMarker: async (k) => (markers instanceof Map ? markers.get(k) || false : markers.has(k)),
     saveMarker: async (k, v) => { saved.push([k, v]); },
     write: async (w) => { written.push(w); return { ok: true, filled: true }; },
   };
@@ -356,6 +356,35 @@ t('index.js has the boot run-once, claimed before it runs and called at boot', (
   const body = src.slice(src.indexOf('async function runLostReasonFillOnceIfRequested()'));
   assert.ok(body.indexOf('claimRunOnce(') > 0 && body.indexOf('claimRunOnce(') < body.indexOf('await runLostReasonFill('));
   assert.ok(src.includes("runLostReasonFillOnceIfRequested().catch("));
+});
+
+t('a marker says unclear only when REVI read the call and wrote no reason', () => {
+  assert.strictEqual(lr.markerState(JSON.stringify({ lost_reason: null, status: 'unclear' })), 'unclear');
+  assert.strictEqual(lr.markerState({ lost_reason: null, evidence: 'x' }), 'unclear');
+  assert.strictEqual(lr.markerState(JSON.stringify({ lost_reason: 'budget', status: 'filled' })), 'settled');
+  assert.strictEqual(lr.markerState(JSON.stringify({ lost_reason: null, status: 'already_filled' })), 'settled');
+  for (const v of ['asked|2026-12-21', '', null, undefined, 7]) assert.strictEqual(lr.markerState(v), 'settled');
+});
+
+t('an outcome marked unclear on an earlier run is not read again but can still be asked about', async () => {
+  let calls = 0;
+  const markers = new Map([['lost-reason:a1', 'unclear'], ['lost-reason:a2', 'settled'], ['lost-reason:a3', true]]);
+  const w = world({
+    outcomes: [outcome('a1'), outcome('a2'), outcome('a3')],
+    appts: ['a1', 'a2', 'a3'].map((id) => ({ ...appt(id), closer_id: 'c@example.com' })),
+    scores: [score()],
+    answer: () => { calls += 1; return '{"lost_reason":"budget"}'; },
+    markers,
+  });
+  const { tally, items } = await lr.run(w.deps, { dryRun: false, now: NOW });
+  assert.strictEqual(calls, 0);
+  assert.strictEqual(w.written.length, 0);
+  assert.strictEqual(w.saved.length, 0);
+  assert.strictEqual(tally.candidates, 0);
+  assert.deepStrictEqual(items.map((i) => [i.appointmentId, i.status]), [['a1', 'unclear']]);
+  const pick = (asked) => lr.pickAsks(items, { now: NOW, asked, slackIdFor: () => 'U1' }).asks.map((a) => a.appointmentId);
+  assert.deepStrictEqual(pick(new Set()), ['a1']);
+  assert.deepStrictEqual(pick(new Set(['a1'])), []);
 });
 
 (async () => {

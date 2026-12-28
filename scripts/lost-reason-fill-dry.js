@@ -35,9 +35,9 @@ const lr = require('../lib/lostReasonFill');
       return r.content?.[0]?.text;
     },
     hasMarker: async (key) => {
-      const { data, error } = await max.from('agent_knowledge').select('key').eq('key', key).limit(1);
+      const { data, error } = await max.from('agent_knowledge').select('key, value').eq('key', key).limit(1);
       if (error) throw new Error('agent_knowledge read failed: ' + error.message);
-      return Boolean(data && data.length);
+      return data && data.length ? lr.markerState(data[0].value) : false;
     },
     saveMarker: async () => { throw new Error('a dry run never saves'); },
     write: async () => { throw new Error('a dry run never writes'); },
