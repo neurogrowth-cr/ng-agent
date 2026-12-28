@@ -2151,3 +2151,11 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Verified.** `node test/work-orders.test.js` (41 checks: mode, verdict filter, order shape, validator, batch, migration and module agree, wiring), every file in `test/` green locally, CI `checks` green on #711, GitHub deployment status success for `01d3859` at 2026-12-28 02:37 UTC. The table exists with RLS on and 0 rows.
 - **Not seen yet.** No order row, because AXON has sent no verdict event yet (0 in `agent_events`). The first is due with the next weekday 07:45 CR verdict run that records a weak or few-positives verdict; within 5 minutes of it one `[work-orders] shadow: ...` log line and one row should appear. Railway logs were not read (the Railway MCP answered Unauthorized).
 - **Next (not started).** Step 3: the draft job and the reviewer run dry on past verdicts, Gerald and Valeria rate the drafts, that becomes the reviewer's frozen test set (ng-axon).
+
+## 2026-12-27: an unclear outcome still gets the closer question (#719)
+
+- **Bug.** When REVI read the call and could not tell why, `lostReasonFill.run` saved an `unclear` marker and skipped the outcome on every later run. `pickAsks` only sees the current run's items, so the question could only go out on the run that first read the call. One disqualified outcome (2026-12-18) was read on 2026-12-21, before `LOST_REASON_ASK_MODE=live`, and stayed blank with no question.
+- **Fix.** `markerState(value)` in `lib/lostReasonFill.js` returns `unclear` or `settled`. `hasMarker` (index.js and `scripts/lost-reason-fill-dry.js`) now reads the marker value and returns that state. An `unclear` one is handed to the question step as an item; the model is not called again, nothing is written, the tally does not count it.
+- **Limits unchanged.** One question per outcome (ask marker), nothing older than 14 days, 5 per closer.
+- **Tests.** `test/lost-reason-fill.test.js`, 39. Dry run on real data: 0 to fill, 1 outcome would be asked about.
+- **To see.** The first real question, expected on the next 16:00 CR run, and its answer by tap.
