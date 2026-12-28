@@ -2103,3 +2103,13 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Dash.** #820 reads the same key and prices the same way (`src/lib/llm/pricing.ts` `cacheWrite5m`). The two price tables are still hand-mirrored.
 - **Not done.** REVI (`engine/lib/llmlog.js`) and AXON (`lib/llm-usage.js`) do not log the lifetime. Their 5-minute chat loops wrote about 0.5M tokens in the 30 days to 2026-12-27, under USD 1 of overstatement. AXON's factory and REVI's scorer do write for 1 hour, so they are right as they are.
 - **Verified.** `node --check index.js`, 131 test files green.
+
+## 2026-12-27: a Kai alert still open after 3 hours goes to the fulfillment team (#713)
+
+- **Why.** In the 2026-12-24 to 12-26 spend-limit outage the alert tagged only Ron for about 40 hours. Ron, 2026-12-27: escalate to the fulfillment team after 3 hours.
+- **What.** `stepKaiWatch` returns `escalations`. An alerted check still failing 3 hours after its outage began (the first failure when the check knows it, else the first alert) is posted once to `PORTAL_REQUEST_CHANNEL` (#ng-marktech-internal) with `@fulfillment`, in Spanish: what is wrong, how long, how many replies, reach Ron by phone or WhatsApp, clients can answer by hand from the dashboard inbox. When that alert closes on proof, the same channel gets `KAI RESUELTO`.
+- **Which checks.** Only `health` (Kai is down), `errors:usage_limit` (Anthropic spending limit) and `prosp_billing_agency` (NeuroGrowth's Prosp payment refused): clients are losing replies now and the evidence is hard. Every other check stays with Ron.
+- **Once per outage.** The outage start is kept in `agent_knowledge` under `kai-escalated:<check>`, so a restart does not tell the team twice. Ron's own alert and 6 hour reminders are unchanged.
+- **Flags, none set.** `KAI_ESCALATION=off` stops it, `KAI_ESCALATE_AFTER_MIN` changes the wait, `KAI_ESCALATION_CHANNEL` changes the channel.
+- **Verified.** 132 test files green; 18 new checks in `test/kai-health-watch.test.js` (a 42 hour outage escalates exactly once, at the first check after 3 hours; fixed inside 3 hours the team never hears of it). Deploy `54a47f5` SUCCESS. Not seen live: the post itself needs a real outage of 3 hours.
+- **Not done.** After a Max restart in the middle of an escalated outage the all clear to the team is not posted (the flag is in memory). No second step after the team (nobody is phoned by Max).
