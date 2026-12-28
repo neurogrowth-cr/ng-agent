@@ -42,6 +42,7 @@ check('1a  spending limit', kai.classifyKaiError(USAGE_LIMIT_ROW), 'usage_limit'
 check('1b  dead Slack channel', kai.classifyKaiError(SLACK_ROW), 'slack');
 check('1c  slack_notify_failed event', kai.classifyKaiError({ event: 'slack_notify_failed', error: 'boom' }), 'slack');
 check('1d  Prosp send failure', kai.classifyKaiError({ event: 'send_failed', error: 'Prosp send failed at POST' }), 'prosp_send');
+check('1d2 prospect removed the connection is no send problem', kai.classifyKaiError({ event: 'send_failed', error: 'Prosp send failed at POST /api/v1/leads/send-message. Last: {"message":"You do not have permission to message this user. Please add them to your friend list to send a message."}' }), 'not_connected');
 check('1e  anything else', kai.classifyKaiError({ event: 'error', error: 'Cannot read properties of undefined' }), 'pipeline');
 
 // ── 2. Intake window (CR business hours, weekdays)
