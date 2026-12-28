@@ -28060,9 +28060,9 @@ async function runLostReasonFill(_correlationId) {
       return response.content?.[0]?.text;
     },
     hasMarker: async (key) => {
-      const { data, error } = await supabase.from('agent_knowledge').select('key').eq('key', key).limit(1);
+      const { data, error } = await supabase.from('agent_knowledge').select('key, value').eq('key', key).limit(1);
       if (error) throw new Error('agent_knowledge read failed: ' + error.message);
-      return Boolean(data && data.length);
+      return data && data.length ? lostReasonFill.markerState(data[0].value) : false;
     },
     saveMarker: async (key, value) => { await upsertKnowledge('process', key, JSON.stringify(value), 'lost-reason-fill'); },
     write: writeLostReasonToPortal,
