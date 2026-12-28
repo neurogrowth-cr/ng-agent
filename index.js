@@ -20989,7 +20989,9 @@ async function checkKaiHealth() {
   }
 
   const results = kaiHealth.evaluateKaiChecks({ health, snapshot, snapshotError, now, spool });
-  const { state, alerts, recoveries, expired } = kaiHealth.stepKaiWatch(kaiWatchState, results, now, { blind: !snapshot });
+  const { state, alerts, recoveries, expired, escalations } = kaiHealth.stepKaiWatch(kaiWatchState, results, now, {
+    blind: !snapshot, escalateAfterMs: kaiEscalateAfterMs(), escalateIds: kaiHealth.ESCALATE_IDS,
+  });
   kaiWatchState = state;
   // Dropped with no proof either way: logged, never posted as a recovery.
   for (const e of expired) console.log(`[kai-health] ${e.id} dropped after 24h with no new failure and no success seen (no recovery posted)`);
@@ -20999,6 +21001,8 @@ async function checkKaiHealth() {
   }
   for (const a of alerts) await postKaiWatch(kaiHealth.formatKaiAlert(a, RON_SLACK_ID));
   for (const r of recoveries) await postKaiWatch(kaiHealth.formatKaiRecovery(r));
+  for (const e of escalations) await postKaiEscalation(e, now);
+  for (const r of recoveries) if (r.escalated) await postKaiEscalationRecovery(r);
   // Anthropic told Kai the Console limit is reached: that is the 100% budget
   // alert, whatever the estimate says.
   const limitHit = alerts.find((a) => a.id === 'errors:usage_limit');
@@ -21011,6 +21015,38 @@ async function checkKaiHealth() {
   }
   // An unreadable spool counts as holding: parked events must not read as a silent workspace.
   await checkProspWorkspaceQuiet(now, spool ? spool.rows.length : 1);
+}
+
+// A Kai alert still open after 3 hours goes to the fulfillment team (Ron,
+// 2026-12-26), where they already get Max's tags. Once per outage: the outage
+// start is kept in agent_knowledge so a restart does not tell them twice.
+// KAI_ESCALATION=off stops it; KAI_ESCALATE_AFTER_MIN changes the wait.
+const KAI_ESCALATION_CHANNEL = process.env.KAI_ESCALATION_CHANNEL || PORTAL_REQUEST_CHANNEL;
+function kaiEscalateAfterMs() {
+  if (String(process.env.KAI_ESCALATION || '').trim().toLowerCase() === 'off') return 0;
+  const minutes = Number(process.env.KAI_ESCALATE_AFTER_MIN);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60 * 1000 : kaiHealth.ESCALATE_AFTER_MS;
+}
+async function postKaiEscalation(e, now) {
+  try {
+    const dedupKey = `kai-escalated:${e.id}`;
+    const { data: prior, error } = await supabase.from('agent_knowledge').select('value').eq('key', dedupKey).limit(1);
+    if (error) throw new Error(error.message);
+    if (prior && prior.length && String(prior[0].value) === String(e.openedAt)) return;
+    const text = kaiHealth.formatKaiEscalation(e, now, { mention: `<!subteam^${PORTAL_REQUEST_USERGROUP}|@fulfillment>`, ronId: RON_SLACK_ID });
+    await postToSlack(KAI_ESCALATION_CHANNEL, text);
+    await upsertKnowledge('process', dedupKey, String(e.openedAt), 'kai-escalation');
+    console.log(`[kai-health] ${e.id} escalated to ${KAI_ESCALATION_CHANNEL}`);
+  } catch (err) {
+    console.error('[kai-health] escalation failed:', err.message);
+  }
+}
+async function postKaiEscalationRecovery(r) {
+  try {
+    await postToSlack(KAI_ESCALATION_CHANNEL, kaiHealth.formatKaiEscalationRecovery(r));
+  } catch (err) {
+    console.error('[kai-health] escalation recovery post failed:', err.message);
+  }
 }
 
 // Once a month, to Ron and the agent channel like the estimate-based API
