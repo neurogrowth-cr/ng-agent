@@ -2132,3 +2132,11 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **What.** `classifyKaiError` (`lib/kaiHealth.js`) returns `not_connected` for a `send_failed` row with that text. That class is in no alert, so the row is dropped. Every other failed send is still `prosp_send`.
 - **Kai's side.** ng-automation #219: `status_reason` `not_connected`, and the follow-up watch stops that lead, so the same send is not tried again at the next mark.
 - **Verified.** `node test/kai-health-watch.test.js` (check 1d2 new), CI `checks` green, deploy success 2026-12-28 02:25 UTC.
+
+## 2026-12-27: guardian conversation owner in shadow is ON (Ron's go)
+
+- **What.** Ron said yes on 2026-12-27. `GUARDIAN_OWNER=shadow` and `GUARDIAN_OWNER_SINCE=2026-12-28` are set on `ng-pm-MAX` (Railway, production) since 20:31 CR. No code change. The code is #710.
+- **What it does now.** For each Instagram DM ad conversation that is new from 2026-12-28 00:00 CR, Max tells Ron by DM what he would have answered, one thread per conversation. Nothing goes to a lead, nothing is written in GHL. Live mode is not built.
+- **Verified.** Set right after the 20:30 guardian run logged `ok`, with no run-once job in flight. Deploy success. Boot line: `guardian conversation owner (*/5 * * * *) mode=shadow since=2026-12-28T06:00:00.000Z`, no errors. First pass at 20:35 CR logged `guardian_owner_run` `ok`; `guardian_conversations` has 0 rows, as expected before the start day.
+- **Stop it.** `GUARDIAN_OWNER=off` on the service (a restart), or the `guardian-off` tag on one contact.
+- **Next.** Read the shadow week with Ron around 2027-01-04: how many turns, how many he would have sent as written. That read decides build step 3 (live). The first real shadow DM has not been seen yet.
