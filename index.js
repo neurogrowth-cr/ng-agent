@@ -25697,7 +25697,8 @@ async function guardianStats(now) {
     .select('id, contact_id, kind, status, mode, approved_by, lead_message_at, created_at, approved_at, sent_at, updated_at, window_closes_at')
     .gte('created_at', weekAgoIso).limit(5000);
   if (error) throw new Error(`guardian_actions read: ${error.message}`);
-  const all = rows || [];
+  // Shadow turns of the conversation owner pilot (kind `owner`) are not cards.
+  const all = (rows || []).filter((r) => r.kind !== 'owner');
   const today = all.filter((r) => r.created_at >= dayStartIso);
   // Auto-sent strikes are Max's call, not an approval by Sebastián.
   const decided = all.filter((r) => ['approved', 'sending', 'sent', 'send_failed', 'handled', 'rejected'].includes(r.status) && !GUARDIAN_AUTO_ACTORS.has(r.approved_by));
@@ -25871,6 +25872,398 @@ cron.schedule('*/15 8-20 * * *', wrapCronJob('runGuardianCheck', async (c) => { 
 cron.schedule('0 18 * * 1-6', wrapCronJob('runGuardianDigest', async (c) => { await runGuardianDigest(c); }), { timezone: 'America/Costa_Rica' });
 cron.schedule('5 * * * *', wrapCronJob('runGuardianWatchdog', async (c) => { await runGuardianWatchdog(c); }), { timezone: 'America/Costa_Rica' });
 console.log(`Registered static cron: pipeline guardian (*/15 8-20, digest 0 18 Mon-Sat, watchdog 5 * * * *) mode=${guardianMode()}${guardianDisabled() ? ' DISABLED' : ''}`);
+
+// ─── GUARDIAN CONVERSATION OWNER (pilot: Instagram DM ad leads, shadow) ─────
+// Max carries the pre-qualifying chat end to end for one segment: new leads of
+// the Instagram DM ads. This build is SHADOW only: every 5 minutes Max reads
+// each lead turn of the segment and tells Ron, in his DM, what he would have
+// written (or why he would have stayed quiet or passed it to Sebastián).
+// Nothing reaches a lead, nothing is written on the contact, and Sebastián and
+// the guardian keep working those chats as today. One DM per conversation,
+// with each turn as a reply in its thread; each turn is also a guardian_actions
+// row (kind `owner`, status `skipped`, so it is never an open card) and the
+// conversation's state lives in guardian_conversations (migration 029).
+//   GUARDIAN_OWNER=off (default) | shadow. `live` is not built: it runs shadow.
+//   GUARDIAN_OWNER_SINCE=YYYY-MM-DD  go-live date (Costa Rica). Only chats born
+//     on or after it are read (no backfill); without it nobody is in the pilot.
+//   GUARDIAN_OWNER_SEGMENT=ig_dm_ads  the only segment there is.
+//   GUARDIAN_DISABLED=true stops this pass too.
+// Decision: plan-of-record UPDATE 2026-12-18. Spec: tasks/specs/guardian-
+// conversation-owner.md (build step 2). Rules in lib/guardianOwner.js, tested
+// in test/guardian-owner.test.js.
+const guardianOwner = require('./lib/guardianOwner');
+const GUARDIAN_OWNER = guardianOwner.ownerMode(process.env.GUARDIAN_OWNER);
+const GUARDIAN_OWNER_SEGMENT = String(process.env.GUARDIAN_OWNER_SEGMENT || 'ig_dm_ads').trim().toLowerCase();
+const GUARDIAN_OWNER_SINCE_MS = guardianOwner.parseSince(process.env.GUARDIAN_OWNER_SINCE);
+const GUARDIAN_OWNER_KEY = 'guardian-owner';
+const GUARDIAN_OWNER_MAX_PAGES = 30;                 // 3,000 messages: past it the chat is not read at all
+const GUARDIAN_OWNER_MAX_VOICE_NOTES = 12;
+const GUARDIAN_OWNER_RECHECK_MS = 30 * 60 * 1000;    // a lead with no ad yet is looked at again (the hourly mark)
+const GUARDIAN_OWNER_MAX_TRIES = 3;
+const guardianOwnerActive = () => GUARDIAN_OWNER.mode !== 'off' && !guardianDisabled();
+let guardianOwnerRunning = false;
+let _guardianOwnerFirstPassLogged = false;
+const _guardianOwnerSeen = new Map();     // conversationId → lastMessageDate already read in full
+const _guardianOwnerSegment = new Map();  // contactId → { in, reason, final, by, campaign, at }
+const _guardianOwnerParents = new Map();  // conversationId → ts of its DM, until the state row holds it
+const _guardianOwnerTries = new Map();    // "<conversationId>|<lead message id>" → { n, error } of the tries that failed
+let _guardianOwnerFailing = true;         // unknown at boot: the first pass reads the failure count
+
+// The whole conversation, oldest first (Ron, 2026-12-18: always read all of
+// it). Pages until GHL says there is no more; a page that fails throws, so a
+// turn is never answered on half a chat.
+async function guardianOwnerThread(conversationId) {
+  const all = [];
+  let cursor = null;
+  for (let page = 0; ; page++) {
+    if (page >= GUARDIAN_OWNER_MAX_PAGES) throw new Error(`conversation longer than ${GUARDIAN_OWNER_MAX_PAGES * 100} messages`);
+    const data = await ghlFetchJson(`https://services.leadconnectorhq.com/conversations/${conversationId}/messages?limit=100${cursor ? `&lastMessageId=${encodeURIComponent(cursor)}` : ''}`);
+    const box = data.messages && !Array.isArray(data.messages) ? data.messages : { messages: data.messages || [] };
+    const msgs = box.messages || [];
+    all.push(...msgs);
+    if (!box.nextPage || !msgs.length) break;
+    if (!box.lastMessageId || box.lastMessageId === cursor) throw new Error('conversation paging stalled');
+    cursor = box.lastMessageId;
+  }
+  const seen = new Set();
+  const unique = all.filter((m) => { const k = m && m.id; if (!k) return true; if (seen.has(k)) return false; seen.add(k); return true; });
+  unique.sort((a, b) => new Date(a.dateAdded || a.createdAt || 0) - new Date(b.dateAdded || b.createdAt || 0));
+  return unique;
+}
+
+// Is this lead from an Instagram DM ad, and new since the go-live date? Read
+// from the contact (the ad GHL kept, the ad field, or the mark of lib/igAdText).
+// A final answer is kept for the life of the process; "no ad yet" is asked again.
+async function guardianOwnerSegmentOf(convo, now) {
+  const hit = _guardianOwnerSegment.get(convo.contactId);
+  if (hit && (hit.final || now - hit.at < GUARDIAN_OWNER_RECHECK_MS)) return hit;
+  const contact = await ghlGetContact(convo.contactId);
+  if (!contact) throw new Error('contact read failed');
+  const adField = (await ghlLocationCustomFields()).find((f) => String(f.name || '').trim().toLowerCase() === firstTouchAdLib.AD_FIELD_NAME.toLowerCase());
+  const held = adField && (contact.customFields || []).find((x) => x.id === adField.id);
+  const seg = guardianOwner.inSegment({
+    ad: firstTouchAdLib.firstTouchAd(contact),
+    adField: held && held.value != null ? String(held.value) : '',
+    marked: igAdText.isMarked(contact),
+    createdAt: contact.dateAdded,
+  }, { sinceMs: GUARDIAN_OWNER_SINCE_MS, now });
+  const out = { ...seg, at: now, campaign: seg.in && seg.by !== 'mark' ? guardianOwner.CONFIG.campaign : null };
+  _guardianOwnerSegment.set(convo.contactId, out);
+  return out;
+}
+
+// Max's turn. Returns the answer in the format, or null when it did not come
+// in the format twice. An API error throws: the turn is read again next pass.
+async function guardianOwnerWrite({ system, user }, correlationId, note = '') {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const t0 = Date.now();
+    const res = await anthropic.messages.create({
+      model: MODEL_AGENT, max_tokens: 1500, thinking: THINKING_OFF,
+      system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
+      messages: [{ role: 'user', content: [user, note, attempt ? guardianOwner.FORMAT_RETRY : ''].filter(Boolean).join('\n\n') }],
+    });
+    logLlmFromAnthropicResponse(res, Date.now() - t0, correlationId, 'guardian_owner_writer');
+    const answer = guardianOwner.parseOwnerAnswer((res.content || []).filter((b) => b.type === 'text').map((b) => b.text).join(''));
+    if (answer) return answer;
+  }
+  return null;
+}
+
+// Second read with the owner's house rules. Never throws: a review that fails
+// is a doubt, and a doubt goes to Sebastián.
+async function guardianOwnerReview({ lines, turn, draft, contactName, reg }, correlationId) {
+  const { system, user } = guardianOwner.buildOwnerReviewPrompt({ lines, turn, draft, contactName, reg });
+  try {
+    const t0 = Date.now();
+    const res = await anthropic.messages.create({
+      model: MODEL_AGENT, max_tokens: 900, thinking: THINKING_OFF,
+      system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
+      messages: [{ role: 'user', content: user }],
+    });
+    logLlmFromAnthropicResponse(res, Date.now() - t0, correlationId, 'guardian_owner_reviewer');
+    return guardian.parseReview((res.content || []).filter((b) => b.type === 'text').map((b) => b.text).join(''));
+  } catch (err) {
+    console.warn(`[guardian-owner] review failed: ${err.message}`);
+    return { parsed: false, pass: false, note_es: 'no se pudo revisar', known_es: '' };
+  }
+}
+
+// What Max would do with one lead turn: write, check in code, one rewrite,
+// second read, decision (lib/guardianOwner.js, table 3.1).
+async function guardianOwnerDecide({ convo, state, lines, turn, now, stats }, correlationId) {
+  if (turn.mediaOnly) return { decision: guardianOwner.MEDIA_ONLY_DECISION, answer: null, review: null, rewritten: false, firstProblems: [] };
+  const contactName = convo.contactName || convo.fullName || '';
+  // Shadow judges every turn on the real chat: no state from turns Max never sent.
+  const prompt = guardianOwner.buildOwnerPrompt({
+    lines, turn, contactName, contactHasPhone: !!convo.phone, faq: GUARDIAN_FAQ, now,
+    maxMessages: state ? Number(state.max_messages) || 0 : 0,
+  });
+  const check = (a) => {
+    if (a && a.mensaje) a.mensaje = guardianOwner.finalizeOwnerMessage(a.mensaje, { firstName: prompt.ctx.firstName, names: prompt.ctx.names }).text;
+    return guardianOwner.validateOwnerMessage(a, prompt.ctx);
+  };
+  let answer = await guardianOwnerWrite(prompt, correlationId);
+  if (!answer) stats.formatFails++;
+  let problems = check(answer);
+  let rewritten = false;
+  let firstProblems = [];
+  if (answer && problems.length) {
+    firstProblems = problems;
+    const again = await guardianOwnerWrite(prompt, correlationId, guardianOwner.rewriteNote(answer, problems));
+    if (again) { rewritten = true; stats.rewrites++; answer = again; problems = check(again); }
+  }
+  let review = null;
+  const message = answer ? String(answer.mensaje || '').trim() : '';
+  if (answer && !problems.length && message && !['alto', 'pasar_a_sebastian'].includes(answer.paso)) {
+    review = await guardianOwnerReview({ lines, turn, draft: message, contactName, reg: prompt.ctx.reg }, correlationId);
+    stats.reviews++;
+    if (!review.pass) stats.doubts++;
+  }
+  return { decision: guardianOwner.ownerDecision({ answer, problems, review, ctx: prompt.ctx }), answer, review, rewritten, firstProblems };
+}
+
+// One lead turn, start to end: decide, log the row, tell Ron in the thread of
+// that conversation, move the state. Returns the new state row.
+async function guardianOwnerTurn({ convo, state, seg, lines, turn, now, stats }, correlationId) {
+  const tryKey = `${convo.id}|${turn.lastId}`;
+  const nowIso = new Date(now).toISOString();
+  const contactName = convo.contactName || convo.fullName || '';
+  const opps = Array.isArray(convo.opportunities) ? convo.opportunities : [];
+  const card = opps.find((o) => String(o.status || '').toLowerCase() === 'open') || opps[0] || null;
+  const base = state ? {} : {
+    contact_id: convo.contactId, conversation_id: convo.id, opportunity_id: card ? card.id : null,
+    campaign: seg.campaign, segment_by: seg.by || null,
+  };
+  const saveState = async (patch) => {
+    const q = state
+      ? supabase.from('guardian_conversations').update(patch).eq('id', state.id).select('*')
+      : supabase.from('guardian_conversations').upsert({ ...base, ...patch }, { onConflict: 'conversation_id' }).select('*');
+    const { data, error } = await q;
+    if (error) throw new Error(`guardian_conversations write: ${error.message}`);
+    return (data && data[0]) || { ...(state || base), ...patch };
+  };
+  // A turn that keeps failing is skipped after three tries and said so, never
+  // retried for a day at one model call per pass.
+  const tried = _guardianOwnerTries.get(tryKey) || { n: 0, error: '' };
+  if (tried.n >= GUARDIAN_OWNER_MAX_TRIES) {
+    _guardianOwnerTries.delete(tryKey);
+    stats.gaveUp++;
+    await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `⚠️ Sombra del piloto: un turno de un prospecto no se pudo registrar tras ${GUARDIAN_OWNER_MAX_TRIES} intentos y Max lo salta. Último error: ${tried.error || 'sin detalle'}. Al prospecto no se le envió nada.` }).catch((e) => console.warn(`[guardian-owner] give-up DM failed: ${e.message}`));
+    return saveState({ last_lead_message_at: new Date(turn.lastAt).toISOString(), updated_at: nowIso });
+  }
+  // A model call that fails is not a try: the turn waits for the next pass.
+  const decided = await guardianOwnerDecide({ convo, state, lines, turn, now, stats }, correlationId);
+  try {
+    return await guardianOwnerRecord({ convo, state, card, contactName, turn, now, nowIso, stats, saveState, tryKey, ...decided }, correlationId);
+  } catch (err) {
+    _guardianOwnerTries.set(tryKey, { n: tried.n + 1, error: String((err && err.message) || err).slice(0, 160) });
+    throw err;
+  }
+}
+
+// The turn is decided: log its row, tell Ron, move the state.
+async function guardianOwnerRecord({ convo, state, card, contactName, turn, now, nowIso, stats, saveState, tryKey, decision, answer, review, rewritten, firstProblems }, correlationId) {
+  const next = guardianOwner.nextRow(state, { decision, answer, turn, mode: 'shadow', now });
+  const text = guardianOwner.formatShadowTurn({ turn, decision, answer, review, rewritten, firstProblems, ficha: next.ficha });
+  const contract = guardianOwner.validateShadowTurn(text);
+  if (!contract.ok) throw new Error(`shadow turn contract: ${contract.problems.join('; ')}`);
+
+  // Claim the turn first (one row per conversation, lead message and day): two
+  // overlapping passes must not tell Ron twice.
+  const row = {
+    contact_id: convo.contactId, conversation_id: convo.id, opportunity_id: card ? card.id : null, contact_name: contactName || null,
+    channel: turn.chan || 'instagram', step: `owner:${turn.lastId}`, kind: 'owner',
+    intent: decision.step, verdict: decision.action, stage_id: card ? card.pipelineStageId || null : null,
+    mode: 'owner_shadow', draft: decision.message || '', problems: decision.reasons.length ? decision.reasons.join('; ').slice(0, 900) : null,
+    status: 'skipped', lead_message_at: new Date(turn.lastAt).toISOString(),
+    // Not the guardian's `revisado` mark: nothing that reads that mark may ever pick this row up.
+    last_error: review ? `owner:${guardian.reviewMark(review)}` : null,
+    correlation_id: correlationId, day: guardian.crDay(now),
+  };
+  const { data: ins, error: insErr } = await supabase.from('guardian_actions')
+    .upsert(row, { onConflict: 'conversation_id,step,day', ignoreDuplicates: true }).select('id');
+  if (insErr) throw new Error(`guardian_actions insert: ${insErr.message}`);
+  let rowId = ins && ins[0] ? ins[0].id : null;
+  if (!rowId) {
+    // Logged already. Tell Ron now only if the first try never did (the row is
+    // stamped once he is told) and had its time.
+    const { data: prior } = await supabase.from('guardian_actions').select('id, updated_at, created_at')
+      .eq('conversation_id', convo.id).eq('step', row.step).eq('day', row.day).maybeSingle();
+    if (prior && !prior.updated_at && now - Date.parse(prior.created_at) > 10 * 60 * 1000) rowId = prior.id;
+    else stats.duplicates++;
+  }
+  let parentTs = (state && state.shadow_slack_ts) || _guardianOwnerParents.get(convo.id) || null;
+  if (rowId) {
+    const head = { contactName, channel: turn.chan, ghlLink: ghlContactLink(convo.contactId) };
+    if (!parentTs) {
+      const parent = await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: guardianOwner.formatShadowParent(head) });
+      parentTs = parent.ts;
+      _guardianOwnerParents.set(convo.id, parentTs);
+    }
+    const posted = await slack.client.chat.postMessage({ channel: RON_SLACK_ID, thread_ts: parentTs, text });
+    // The ficha as it would be left on the contact, the first time an exit to a person is reached.
+    if ((decision.exit === 'A' || decision.exit === 'B') && !(state && state.exit) && guardianOwner.fichaFilled(next.ficha)) {
+      await slack.client.chat.postMessage({ channel: RON_SLACK_ID, thread_ts: parentTs, text: guardianOwner.formatShadowFicha(next.ficha, { now }) })
+        .catch((e) => console.warn(`[guardian-owner] ficha reply failed: ${e.message}`));
+    }
+    // The first line of the DM says where the chat stands, so the list reads without opening each thread.
+    await slack.client.chat.update({ channel: posted.channel, ts: parentTs, text: guardianOwner.formatShadowParent({ ...head, last: { at: turn.lastAt, action: decision.action, step: decision.step } }) })
+      .catch((e) => console.warn(`[guardian-owner] parent update failed: ${e.message}`));
+    // No Slack ids on the row: nothing that looks a card up by its Slack message may find a shadow turn.
+    const { error: toldErr } = await supabase.from('guardian_actions').update({ updated_at: nowIso }).eq('id', rowId);
+    if (toldErr) console.warn(`[guardian-owner] told stamp failed: ${toldErr.message}`);
+  }
+  const saved = await saveState({ ...next, shadow_slack_ts: parentTs });
+  _guardianOwnerTries.delete(tryKey);
+  _guardianOwnerParents.delete(convo.id);
+  stats.turns++;
+  stats[decision.action] = (stats[decision.action] || 0) + 1;
+  return saved;
+}
+
+async function guardianOwnerRun(now, stats, correlationId) {
+  const skip = (r) => { stats.skips[r] = (stats.skips[r] || 0) + 1; };
+  const sinceMs = GUARDIAN_OWNER_SINCE_MS;
+  const all = await hotSearchConversations(Math.max(sinceMs, now - guardianOwner.CONFIG.turnMaxAgeMs));
+  stats.convos = all.length;
+  const live = new Set(all.map((c) => c.id));
+  for (const id of _guardianOwnerSeen.keys()) if (!live.has(id)) _guardianOwnerSeen.delete(id);
+  // New chats only (no backfill): the conversation was born on or after the go-live date.
+  const born = all.filter((c) => c.id && c.contactId && Number(c.dateAdded) >= sinceMs);
+  stats.born = born.length;
+  const todo = born.filter((c) => _guardianOwnerSeen.get(c.id) !== Number(c.lastMessageDate)).slice(0, 100);
+  if (!todo.length) return;
+  // Clients write on the same channels. Without the client list the pass holds (fail closed).
+  const clientEmails = await loadActiveClientEmails();
+  if (!clientEmails) throw new Error('client list unavailable (portal client_dashboards)');
+  const igHeld = await igGuideHeldConversations(now);
+  const { data: rows, error } = await supabase.from('guardian_conversations').select('*').in('conversation_id', todo.map((c) => c.id));
+  if (error) throw new Error(`guardian_conversations read: ${error.message}`);
+  const stateOf = new Map((rows || []).map((r) => [r.conversation_id, r]));
+  let turnsToday = null;
+  const gone = [];
+
+  for (const c of todo) {
+    if (stats.tried >= guardianOwner.CONFIG.maxTurnsPerPass) { stats.capHit = true; break; }
+    try {
+      let state = stateOf.get(c.id) || null;
+      const screen = guardian.guardianScreen(c, { now, clientEmails, igHeld, personalTag: PERSONAL_CONTACT_TAG, offTag: GUARDIAN_OFF_TAG });
+      if (!screen.keep) {
+        skip(screen.reason);
+        // The card moved past the guardian's stages: the lead booked. What really
+        // happened, kept next to what Max would have done.
+        if (screen.reason === 'call_booked_or_later' && state && state.state !== 'booked') {
+          const { error: bErr } = await supabase.from('guardian_conversations').update({ state: 'booked', updated_at: new Date(now).toISOString() }).eq('id', state.id);
+          if (bErr) console.warn(`[guardian-owner] booked mark failed: ${bErr.message}`);
+          else stats.booked++;
+        }
+        continue;
+      }
+      const seg = await guardianOwnerSegmentOf(c, now);
+      if (!seg.in) {
+        skip(`segment_${seg.reason}`);
+        if (seg.final) _guardianOwnerSeen.set(c.id, Number(c.lastMessageDate));
+        continue;
+      }
+      stats.inSegment++;
+      let messages;
+      try { messages = await guardianOwnerThread(c.id); } catch (err) {
+        // A conversation deleted or merged in GHL answers 400 for ever (the guardian's
+        // close and the setter digest meet them). It is left until it gets a new
+        // message and counted; it never fails the pass. Anything else still throws.
+        if (!guardianOwner.isGoneConversation(err)) throw err;
+        skip('conversation_gone');
+        gone.push(c.id);
+        _guardianOwnerSeen.set(c.id, Number(c.lastMessageDate));
+        continue;
+      }
+      stats.read++;
+      // Voice notes read as text, like the guardian does (same cache, same daily ceiling).
+      if (GUARDIAN_VOICE_NOTES) {
+        const notes = messages.map(guardianVoice.voiceAttachment).filter((n) => n && !n.offHost)
+          .sort((a, b) => b.at - a.at).slice(0, GUARDIAN_OWNER_MAX_VOICE_NOTES);
+        const heard = await guardianVoiceTranscripts(notes, stats, now);
+        if (heard.size) messages = guardianVoice.applyTranscripts(messages, heard);
+      }
+      const lines = guardianOwner.ownerLines(messages, { isAutomatedBody: strikeIsAutomatedBody, maxUserId: IG_GUIDE_MAX_GHL_USER_ID });
+      const cursorOf = (s) => (s && s.last_lead_message_at ? Date.parse(s.last_lead_message_at) : 0);
+      for (const turn of guardianOwner.pendingTurns(lines, { afterMs: cursorOf(state), sinceMs, now })) {
+        if (stats.tried >= guardianOwner.CONFIG.maxTurnsPerPass) { stats.capHit = true; break; }
+        if (turnsToday === null) {
+          const { count, error: cErr } = await supabase.from('guardian_actions').select('id', { count: 'exact', head: true }).eq('kind', 'owner').eq('day', guardian.crDay(now));
+          if (cErr) throw new Error(`guardian_actions count: ${cErr.message}`);
+          turnsToday = count || 0;
+        }
+        if (turnsToday >= guardianOwner.CONFIG.maxTurnsPerDay) { stats.dayCapHit = true; break; }
+        stats.tried++; // counted before the model is called: a pass that fails is still capped
+        state = await guardianOwnerTurn({ convo: c, state, seg, lines, turn, now, stats }, correlationId);
+        stateOf.set(c.id, state);
+        turnsToday++;
+      }
+      const after = { afterMs: cursorOf(state), sinceMs, now };
+      if (!guardianOwner.pendingTurns(lines, after).length && !guardianOwner.hasUnsettledTurn(lines, after)) _guardianOwnerSeen.set(c.id, Number(c.lastMessageDate));
+    } catch (err) {
+      stats.errors++;
+      stats.lastError = String((err && err.message) || err).slice(0, 200);
+      console.warn(`[guardian-owner] conversation ${c.id}: ${stats.lastError}`);
+    }
+  }
+  // Several chats refused and none read is GHL refusing, not dead chats: nothing
+  // is set aside and the pass fails, so a broken GHL is never an all-clear.
+  stats.gone = gone.length;
+  if (gone.length >= 2 && !stats.read) {
+    for (const id of gone) _guardianOwnerSeen.delete(id);
+    throw new Error(`GHL refused every conversation read (${gone.length})`);
+  }
+}
+
+// Fail closed: three failed passes in a row tell Ron by DM (never a team channel).
+async function guardianOwnerFailureState(failed) {
+  const key = `${GUARDIAN_OWNER_KEY}:failures`;
+  let prev = 0;
+  try { prev = Number(hotParse((await hotReadKnowledge([key])).get(key))?.count) || 0; } catch (_) { /* a failed read counts from zero */ }
+  const next = hotReplies.nextFailureState(prev, failed);
+  if (next.count !== prev) await upsertKnowledge('process', key, JSON.stringify({ count: next.count, at: Date.now() }), GUARDIAN_OWNER_KEY);
+  return next;
+}
+
+async function runGuardianOwnerCheck(correlationId) {
+  if (!guardianOwnerActive()) return;
+  if (guardianOwnerRunning) return;
+  guardianOwnerRunning = true;
+  const now = Date.now();
+  const stats = { mode: GUARDIAN_OWNER.mode, segment: GUARDIAN_OWNER_SEGMENT, since: Number.isFinite(GUARDIAN_OWNER_SINCE_MS) ? new Date(GUARDIAN_OWNER_SINCE_MS).toISOString() : null, convos: 0, born: 0, inSegment: 0, read: 0, tried: 0, turns: 0, write: 0, silent: 0, handoff: 0, stop: 0, rewrites: 0, reviews: 0, doubts: 0, formatFails: 0, duplicates: 0, booked: 0, gaveUp: 0, gone: 0, skips: {}, errors: 0, capHit: false, dayCapHit: false };
+  try {
+    // No go-live date, or a segment this build does not know: nobody is in the pilot.
+    const ready = Number.isFinite(GUARDIAN_OWNER_SINCE_MS) && GUARDIAN_OWNER_SEGMENT === 'ig_dm_ads';
+    let thrown = null;
+    if (ready) { try { await guardianOwnerRun(now, stats, correlationId); } catch (err) { thrown = err; stats.error = String((err && err.message) || err).slice(0, 300); } }
+    else stats.note = Number.isFinite(GUARDIAN_OWNER_SINCE_MS) ? 'unknown_segment' : 'no_since_date';
+    const failed = !!thrown || (stats.errors > 0 && stats.turns === 0);
+    if (ready && (failed || _guardianOwnerFailing)) {
+      const st = await guardianOwnerFailureState(failed).catch(() => ({ count: 0, postBroken: false }));
+      _guardianOwnerFailing = failed;
+      if (st.postBroken) {
+        await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: `⚠️ CHECK BROKEN: el modo dueño en sombra (piloto de Instagram) falló ${st.count} pasadas seguidas. Último error: ${stats.error || stats.lastError || 'sin detalle'}. A los prospectos no se les envió nada: en sombra Max nunca envía.` })
+          .catch((e) => console.warn(`[guardian-owner] broken DM failed: ${e.message}`));
+      }
+    }
+    // One line in the run log when the pass read a chat or failed, and once per boot.
+    if (failed || stats.read || stats.booked || stats.gone || !_guardianOwnerFirstPassLogged) {
+      guardianLog('guardian_owner_run', thrown ? 'error' : stats.errors ? 'partial' : 'ok', stats, correlationId);
+      _guardianOwnerFirstPassLogged = true;
+    }
+    if (thrown) throw thrown;
+  } finally {
+    guardianOwnerRunning = false;
+  }
+}
+
+cron.schedule('*/5 * * * *', wrapCronJob('runGuardianOwnerCheck', async (c) => { await runGuardianOwnerCheck(c); }, { timeoutMs: 4 * 60 * 1000 }), { timezone: 'America/Costa_Rica' });
+console.log(`Registered static cron: guardian conversation owner (*/5 * * * *) mode=${GUARDIAN_OWNER.mode}${guardianDisabled() ? ' DISABLED' : ''} since=${Number.isFinite(GUARDIAN_OWNER_SINCE_MS) ? new Date(GUARDIAN_OWNER_SINCE_MS).toISOString() : 'not set'}`);
+if (GUARDIAN_OWNER.note) console.warn(`[guardian-owner] ${GUARDIAN_OWNER.note}`);
+if (GUARDIAN_OWNER.mode !== 'off' && !Number.isFinite(GUARDIAN_OWNER_SINCE_MS)) console.warn('[guardian-owner] GUARDIAN_OWNER_SINCE is missing or unreadable: nobody is in the pilot until it is set');
+// ─── end guardian conversation owner ────────────────────────────────────────
 
 // ─── BACKLOG REACTIVATION (WhatsApp templates) ───────────────────────────────
 // Plan-of-record UPDATE 2026-10-29; Ron 2026-11-05: Initial Contact to Strike 3
@@ -26788,6 +27181,7 @@ const STATIC_CRON_SCHEDULES = {
   runGuardianDigest:            '0 18 * * 1-6',
   runSetterScorecard:           '0 7 * * 2,6',
   runGuardianWatchdog:          '5 * * * *',
+  runGuardianOwnerCheck:        '*/5 * * * *',
   runBacklogReactivation:       '30 9 * * 1-5',
   runStalledProspectFollowups:  '0 11 * * 1-5',
   runStrikeSalesDigest:         '30 21 * * *',
@@ -28403,7 +28797,8 @@ async function collectClarityMax(window, now, shownItems) {
     for (const m of (r.messages || [])) {
       scanned++;
       if (!m.text || m.user === RON_SLACK_ID || (m.thread_ts && m.thread_ts !== m.ts)) continue;
-      if (/^CLARITY BRIEF/.test(m.text) || /^⚠️ CHECK BROKEN: no Clarity Brief/.test(m.text)) continue;
+      // Shadow posts of the conversation owner pilot are reading, not something waiting for a ✅.
+      if (/^CLARITY BRIEF/.test(m.text) || /^⚠️ CHECK BROKEN: no Clarity Brief/.test(m.text) || guardianOwner.isShadowPost(m.text)) continue;
       if ((m.reactions || []).some((x) => (x.users || []).includes(RON_SLACK_ID))) continue;
       const url = await clarityPermalink(dm, m.ts);
       if (!url) continue;
