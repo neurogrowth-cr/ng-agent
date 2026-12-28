@@ -682,6 +682,65 @@ check('a pleasantry Kai closed is not counted as held back', /NOT IN \('prospect
   check('wq34 no em dash in the digest section', withQuiet.includes('\u2014'), false);
 }
 
+
+// ── Escalation: an alert still open after 3 hours reaches the fulfillment team, once
+{
+  const H = 60 * 60 * 1000;
+  const start = new Date('2026-12-25T02:56:00Z');
+  const opts = { escalateAfterMs: kai.ESCALATE_AFTER_MS, escalateIds: kai.ESCALATE_IDS };
+  const limit = (count) => [{ id: 'errors:usage_limit', failing: true, needed: 1, reason: 'limit', firstFailureAt: start.getTime(), lastFailureAt: start.getTime(), count }];
+  let st = {};
+  const seen = [];
+  let alerts = 0;
+  for (let m = 4; m <= 42 * 60; m += 15) {
+    const now = new Date(start.getTime() + m * 60000);
+    const step = kai.stepKaiWatch(st, limit(1 + Math.floor(m / 90)), now, opts);
+    st = step.state;
+    alerts += step.alerts.length;
+    for (const e of step.escalations) seen.push({ m, e });
+  }
+  check('esc1 a 42 hour outage is escalated exactly once', seen.length, 1);
+  check('esc2 not before 3 hours, and on the first check after', seen[0].m >= 180 && seen[0].m < 195, true);
+  check('esc3 the escalation carries the outage start and the failed count', seen[0].e.openedAt === start.getTime() && seen[0].e.count === 3, true);
+  check('esc4 Ron still gets his own alert and a reminder every 6 hours (7 posts in 42 hours)', alerts, 7);
+  const fixed = kai.stepKaiWatch(st, [{ id: 'errors:usage_limit', failing: false, needed: 1, note: 'A model call worked.' }], new Date(start.getTime() + 43 * H), opts);
+  check('esc5 the recovery of an escalated alert is marked, so the team is told it is over', fixed.recoveries.length === 1 && fixed.recoveries[0].escalated === true, true);
+
+  let quick = kai.stepKaiWatch({}, limit(1), new Date(start.getTime() + 4 * 60000), opts);
+  quick = kai.stepKaiWatch(quick.state, limit(2), new Date(start.getTime() + 2 * H), opts);
+  check('esc6 two hours open: nobody else is told yet', quick.escalations.length, 0);
+  const quickFix = kai.stepKaiWatch(quick.state, [{ id: 'errors:usage_limit', failing: false, needed: 1, note: 'ok' }], new Date(start.getTime() + 2.5 * H), opts);
+  check('esc7 fixed inside 3 hours: the team never hears of it', quickFix.escalations.length === 0 && quickFix.recoveries[0].escalated === undefined, true);
+
+  const slackErr = [{ id: 'errors:slack', failing: true, needed: 1, reason: 'x', firstFailureAt: start.getTime(), lastFailureAt: start.getTime(), repeatOnNewOnly: true }];
+  let other = kai.stepKaiWatch({}, slackErr, new Date(start.getTime() + 60000), opts);
+  other = kai.stepKaiWatch(other.state, slackErr, new Date(start.getTime() + 5 * H), opts);
+  check('esc8 a check outside the list is never escalated', other.escalations.length, 0);
+
+  let off = kai.stepKaiWatch({}, limit(1), new Date(start.getTime() + 60000));
+  off = kai.stepKaiWatch(off.state, limit(9), new Date(start.getTime() + 9 * H));
+  check('esc9 with no wait time set (KAI_ESCALATION=off) nothing is escalated', off.escalations.length, 0);
+
+  // Kai down has no failure time of its own: the clock starts at the first alert.
+  const down = [{ id: 'health', failing: true, needed: 2, reason: 'no answer' }];
+  let h = kai.stepKaiWatch({}, down, new Date(start.getTime()), opts);
+  h = kai.stepKaiWatch(h.state, down, new Date(start.getTime() + 15 * 60000), opts);
+  check('esc10 Kai down alerts on the second miss', h.alerts.length, 1);
+  const h2 = kai.stepKaiWatch(h.state, down, new Date(start.getTime() + 3 * H), opts);
+  check('esc11 and is not escalated until 3 hours after that alert', h2.escalations.length, 0);
+  const h3 = kai.stepKaiWatch(h2.state, down, new Date(start.getTime() + 3 * H + 15 * 60000), opts);
+  check('esc12 then it is', h3.escalations.length === 1 && h3.escalations[0].id === 'health', true);
+
+  const text = kai.formatKaiEscalation(seen[0].e, new Date(start.getTime() + seen[0].m * 60000), { mention: '<!subteam^S1|@fulfillment>', ronId: 'U1' });
+  check('esc13 the team message tags the group and says how long', text.includes('<!subteam^S1|@fulfillment>') && text.includes('KAI SIN RESOLVER: KAI LLEGÓ AL LÍMITE DE GASTO') && text.includes('Lleva 3 horas'), true);
+  check('esc14 it says what to do: reach Ron, clients answer by hand', text.includes('<@U1> por teléfono o WhatsApp') && text.includes('responder a mano desde la bandeja'), true);
+  check('esc15 it counts the replies', text.includes('Van 3 respuestas sin redactar.'), true);
+  const overText = kai.formatKaiEscalationRecovery(fixed.recoveries[0]);
+  check('esc16 the all clear is in Spanish too', overText.includes('KAI RESUELTO: KAI LLEGÓ AL LÍMITE DE GASTO') && overText.includes('Ya funciona de nuevo'), true);
+  check('esc17 no em dash in either message', (text + overText).includes('\u2014'), false);
+  check('esc18 only hard-evidence checks are on the list', kai.ESCALATE_IDS.join(','), 'health,errors:usage_limit,prosp_billing_agency');
+}
+
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
   console.log('\nall kai health watch checks passed');
 })();
