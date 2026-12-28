@@ -26141,6 +26141,7 @@ async function guardianOwnerRun(now, stats, correlationId) {
   if (error) throw new Error(`guardian_conversations read: ${error.message}`);
   const stateOf = new Map((rows || []).map((r) => [r.conversation_id, r]));
   let turnsToday = null;
+  const gone = [];
 
   for (const c of todo) {
     if (stats.tried >= guardianOwner.CONFIG.maxTurnsPerPass) { stats.capHit = true; break; }
@@ -26165,7 +26166,17 @@ async function guardianOwnerRun(now, stats, correlationId) {
         continue;
       }
       stats.inSegment++;
-      let messages = await guardianOwnerThread(c.id);
+      let messages;
+      try { messages = await guardianOwnerThread(c.id); } catch (err) {
+        // A conversation deleted or merged in GHL answers 400 for ever (the guardian's
+        // close and the setter digest meet them). It is left until it gets a new
+        // message and counted; it never fails the pass. Anything else still throws.
+        if (!guardianOwner.isGoneConversation(err)) throw err;
+        skip('conversation_gone');
+        gone.push(c.id);
+        _guardianOwnerSeen.set(c.id, Number(c.lastMessageDate));
+        continue;
+      }
       stats.read++;
       // Voice notes read as text, like the guardian does (same cache, same daily ceiling).
       if (GUARDIAN_VOICE_NOTES) {
@@ -26197,6 +26208,13 @@ async function guardianOwnerRun(now, stats, correlationId) {
       console.warn(`[guardian-owner] conversation ${c.id}: ${stats.lastError}`);
     }
   }
+  // Several chats refused and none read is GHL refusing, not dead chats: nothing
+  // is set aside and the pass fails, so a broken GHL is never an all-clear.
+  stats.gone = gone.length;
+  if (gone.length >= 2 && !stats.read) {
+    for (const id of gone) _guardianOwnerSeen.delete(id);
+    throw new Error(`GHL refused every conversation read (${gone.length})`);
+  }
 }
 
 // Fail closed: three failed passes in a row tell Ron by DM (never a team channel).
@@ -26214,7 +26232,7 @@ async function runGuardianOwnerCheck(correlationId) {
   if (guardianOwnerRunning) return;
   guardianOwnerRunning = true;
   const now = Date.now();
-  const stats = { mode: GUARDIAN_OWNER.mode, segment: GUARDIAN_OWNER_SEGMENT, since: Number.isFinite(GUARDIAN_OWNER_SINCE_MS) ? new Date(GUARDIAN_OWNER_SINCE_MS).toISOString() : null, convos: 0, born: 0, inSegment: 0, read: 0, tried: 0, turns: 0, write: 0, silent: 0, handoff: 0, stop: 0, rewrites: 0, reviews: 0, doubts: 0, formatFails: 0, duplicates: 0, booked: 0, gaveUp: 0, skips: {}, errors: 0, capHit: false, dayCapHit: false };
+  const stats = { mode: GUARDIAN_OWNER.mode, segment: GUARDIAN_OWNER_SEGMENT, since: Number.isFinite(GUARDIAN_OWNER_SINCE_MS) ? new Date(GUARDIAN_OWNER_SINCE_MS).toISOString() : null, convos: 0, born: 0, inSegment: 0, read: 0, tried: 0, turns: 0, write: 0, silent: 0, handoff: 0, stop: 0, rewrites: 0, reviews: 0, doubts: 0, formatFails: 0, duplicates: 0, booked: 0, gaveUp: 0, gone: 0, skips: {}, errors: 0, capHit: false, dayCapHit: false };
   try {
     // No go-live date, or a segment this build does not know: nobody is in the pilot.
     const ready = Number.isFinite(GUARDIAN_OWNER_SINCE_MS) && GUARDIAN_OWNER_SEGMENT === 'ig_dm_ads';
@@ -26231,7 +26249,7 @@ async function runGuardianOwnerCheck(correlationId) {
       }
     }
     // One line in the run log when the pass read a chat or failed, and once per boot.
-    if (failed || stats.read || stats.booked || !_guardianOwnerFirstPassLogged) {
+    if (failed || stats.read || stats.booked || stats.gone || !_guardianOwnerFirstPassLogged) {
       guardianLog('guardian_owner_run', thrown ? 'error' : stats.errors ? 'partial' : 'ok', stats, correlationId);
       _guardianOwnerFirstPassLogged = true;
     }

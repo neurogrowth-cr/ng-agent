@@ -39,6 +39,12 @@ check('mode: any other value is off, and says so', [O.ownerMode('on').mode, /not
 check('since: a day is that Costa Rica day at 00:00', O.parseSince('2026-12-27'), Date.parse('2026-12-27T06:00:00Z'));
 check('since: an ISO time is taken as written', O.parseSince('2026-12-27T15:30:00Z'), Date.parse('2026-12-27T15:30:00Z'));
 check('since: missing or unreadable is null', [O.parseSince(''), O.parseSince(undefined), O.parseSince('mañana')], [null, null, null]);
+// A dead GHL conversation (seen in production 2026-12-27 on the guardian's close) answers 400 for ever.
+check('gone conversation: the messages read refused with 400, 404, 410 or 422',
+  ['GHL 400 on abc123/messages', 'GHL 404 on abc123/messages', 'GHL 410 on abc123/messages', 'GHL 422 on abc123/messages'].map((m) => O.isGoneConversation(new Error(m))), [true, true, true, true]);
+check('gone conversation: a bad moment of GHL, another endpoint or no error is not one',
+  ['GHL 429 on abc123/messages', 'GHL 500 on abc123/messages', 'GHL 401 on abc123/messages', 'GHL 400 on contacts/abc123', 'GHL 400 on conversations/search', 'fetch failed', 'conversation paging stalled'].map((m) => O.isGoneConversation(new Error(m))).concat(O.isGoneConversation(null)),
+  [false, false, false, false, false, false, false, false]);
 
 // ── Segment (step 1) ────────────────────────────────────────────────────────
 {
@@ -401,6 +407,9 @@ const FAQ = [
   check('index: every helper the section calls is declared', NAMES.filter((n) => !declared(n)), []);
   const used = [...new Set((S.match(/\bguardianOwner\.(?!js\b)[A-Za-z_]+/g) || []).map((s) => s.split('.')[1]))];
   check('index: the section does call the rules', used.length >= 15, true);
+  // One dead GHL conversation must not fail every pass; GHL refusing them all must.
+  check('index: a gone conversation is set aside, and several with none read fail the pass',
+    [/if \(!guardianOwner\.isGoneConversation\(err\)\) throw err;/.test(S), S.includes("skip('conversation_gone')"), /if \(gone\.length >= 2 && !stats\.read\) \{[\s\S]{0,160}throw new Error\(`GHL refused every conversation read/.test(S)], [true, true, true]);
   check('index: every rule the section calls is exported by the lib', used.filter((n) => !(n in O)), []);
   check('index: the lib functions the section uses from the guardian and the voice notes exist', [typeof G.guardianScreen, typeof G.parseReview, typeof G.reviewMark, typeof G.crDay, typeof require('../lib/voiceNotes').voiceAttachment, typeof require('../lib/voiceNotes').applyTranscripts, typeof require('../lib/firstTouchAd').firstTouchAd, typeof require('../lib/igAdText').isMarked, typeof require('../lib/hotReplies').nextFailureState], Array(9).fill('function'));
   const mig = fs.readFileSync(path.join(__dirname, '..', 'migrations', '029_guardian_conversations.sql'), 'utf8');
