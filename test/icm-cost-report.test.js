@@ -14,8 +14,8 @@ const block = SRC.slice(
 );
 if (!block) { console.error('FAIL: could not extract the ICM pure block'); process.exit(1); }
 
-const { icmRates, icmCostUsd, icmSummarize, icmBySite, fmtUsd, fmtPct, icmBudgetThreshold, icmMonthProjection, icmCrYesterday, icmSpendFlag, icmDailySpendLines } =
-  new Function(`${block}; return { icmRates, icmCostUsd, icmSummarize, icmBySite, fmtUsd, fmtPct, icmBudgetThreshold, icmMonthProjection, icmCrYesterday, icmSpendFlag, icmDailySpendLines };`)();
+const { icmRates, icmCostUsd, icmSummarize, icmBySite, fmtUsd, fmtPct, icmBudgetThreshold, icmMonthProjection, icmCrYesterday, icmSpendFlag, icmDailySpendLines, icmUnloggedPad, icmLoggedLine } =
+  new Function(`${block}; return { icmRates, icmCostUsd, icmSummarize, icmBySite, fmtUsd, fmtPct, icmBudgetThreshold, icmMonthProjection, icmCrYesterday, icmSpendFlag, icmDailySpendLines, icmUnloggedPad, icmLoggedLine };`)();
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -176,6 +176,28 @@ check('5d  over budget reports 100%', icmBudgetThreshold(130, 100), 1);
 check('5e  no budget never alerts', icmBudgetThreshold(500, 0), 0);
 check('5f  halfway through a 30-day month doubles', near(icmMonthProjection(30, new Date(Date.UTC(2026, 8, 16))), 60), true);
 check('5g  first minutes of the month do not explode', icmMonthProjection(1, new Date(Date.UTC(2026, 9, 1, 0, 1))) < 1000, true);
+
+// ── 7. The pad ends with 2026, and the dashboard's models have their own rates.
+const dec = new Date(Date.UTC(2026, 11, 29, 15));
+const jan = new Date(Date.UTC(2027, 0, 1, 0, 5));
+check('7a  December 2026 pads by 1.6', icmUnloggedPad(dec, {}), 1.6);
+check('7b  December honors API_BUDGET_UNLOGGED_PAD', icmUnloggedPad(dec, { API_BUDGET_UNLOGGED_PAD: '1.25' }), 1.25);
+check('7c  January 2027 has no pad', icmUnloggedPad(jan, {}), 1);
+check('7d  the old variable does not pad 2027', icmUnloggedPad(jan, { API_BUDGET_UNLOGGED_PAD: '1.6' }), 1);
+check('7e  API_BUDGET_PAD can pad 2027', icmUnloggedPad(jan, { API_BUDGET_PAD: '1.1' }), 1.1);
+check('7f  a bad or under-1 value is no pad', [icmUnloggedPad(jan, { API_BUDGET_PAD: 'x' }), icmUnloggedPad(jan, { API_BUDGET_PAD: '0.5' })], [1, 1]);
+check('7g  the last second of 2026 UTC still pads', icmUnloggedPad(new Date(Date.UTC(2026, 11, 31, 23, 59, 59)), {}), 1.6);
+check('7h  padded line names the pad', icmLoggedLine(100, 1.6), 'logged $100.00 + 60% for spend the tables miss');
+check('7i  unpadded line says so', icmLoggedLine(100, 1), 'logged by the agents and the dashboard, no pad');
+check('7j  opus 5.5 has its own rates', (({ prefix, in: i, out, write, write5m, read }) => ({ prefix, i, out, write, write5m, read }))(icmRates('claude-opus-5-5')), { prefix: 'claude-opus-5-5', i: 4, out: 20, write: 8, write5m: 5, read: 0.2 });
+check('7k  sonnet 5.5 is not priced as sonnet 5', icmRates('claude-sonnet-5-5').read, 0.1);
+check('7l  sonnet 5 keeps its row', icmRates('claude-sonnet-5').read, 0.2);
+check('7m  1M opus input and 0.1M output cost 6', near(icmCostUsd({ model: 'claude-opus-5-5', tin: 1e6, tout: 1e5, cw: 0, cr: 0 }).actual, 6), true);
+const unpadded = icmDailySpendLines({ date: 'd', agents: [], mtd: { logged: 50, pad: 1, est: 50, budget: 200, projection: 100 } }).join('\n');
+check('7n  daily post without a pad says so', unpadded.includes('Logged by the agents and the dashboard, no pad') && !unpadded.includes('usage tables miss'), true);
+const src = SRC;
+check('7o  the budget check counts the dashboard', /await add\('Dashboard', \(\) => icmAgentAggregates\('dash', monthStart/.test(src), true);
+check('7p  the budget check takes its pad from icmUnloggedPad', (src.match(/icmUnloggedPad\(now, process\.env\)/g) || []).length, 2);
 
 if (failures) { console.error(`\n${failures} failure(s)`); process.exit(1); }
 console.log('\nall checks passed');
