@@ -15653,7 +15653,33 @@ const ICM_MODEL_RATES = [
   // Haiku 5.5: $0.10/$0.50 for prompts up to 100K tokens (every Max/Kai/REVI
   // classifier prompt is far below that); 1h write 2x, read 0.1x
   { prefix: 'claude-haiku-5-5',  in: 0.1, out: 0.5, write: 0.2, write5m: 0.125, read: 0.01 },
+  // The dashboard's own calls (agent 'dash' in agent_activity since 2026-12-28,
+  // dash #828): the inbox conversation classifier on Opus 5.5, and Sonnet 5.5
+  // when ASK_CHAT_MODEL says so. Same rates as dash src/lib/llm/pricing.ts.
+  { prefix: 'claude-opus-5-5',   in: 4, out: 20, write: 8, write5m: 5, read: 0.2 },
+  { prefix: 'claude-sonnet-5-5', in: 2, out: 10, write: 4, write5m: 2.5, read: 0.1 },
 ];
+// What logged spend is multiplied by for the budget figures.
+// Up to December 2026 the usage tables missed part of the bill (63% caught when
+// the Console limit was hit on 2026-12-24), so those months pad by
+// API_BUDGET_UNLOGGED_PAD (default 1.6). Read against the Console on
+// 2026-12-27, most of the gap was the dashboard's own API key, which logged
+// nothing. It logs since 2026-12-28 and is counted here as its own line, so
+// from January 2027 there is no pad unless API_BUDGET_PAD sets one.
+const ICM_UNPADDED_FROM_MS = Date.UTC(2027, 0, 1);
+function icmUnloggedPad(now, env) {
+  const e = env || {};
+  const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+  const raw = monthStart < ICM_UNPADDED_FROM_MS ? (e.API_BUDGET_UNLOGGED_PAD || 1.6) : (e.API_BUDGET_PAD || 1);
+  const pad = Number(raw);
+  return Number.isFinite(pad) && pad >= 1 ? pad : 1;
+}
+// The "logged" line of the budget alert and the daily spend post.
+function icmLoggedLine(logged, pad) {
+  return pad > 1
+    ? 'logged ' + fmtUsd(logged) + ' + ' + fmtPct(pad - 1) + ' for spend the tables miss'
+    : 'logged by the agents and the dashboard, no pad';
+}
 function icmRates(model) {
   const m = String(model || '').toLowerCase();
   let best = null;
@@ -15782,7 +15808,9 @@ function icmDailySpendLines({ date, agents, mtd, problems = [] }) {
     lines.push(mtd.budget > 0
       ? `• ${fmtUsd(mtd.est)} of ${fmtUsd(mtd.budget)} budget (${fmtPct(mtd.est / mtd.budget)}) · on pace for ${fmtUsd(mtd.projection)} by month end`
       : `• ${fmtUsd(mtd.est)} · on pace for ${fmtUsd(mtd.projection)} by month end (no budget set)`);
-    lines.push(`• Logged ${fmtUsd(mtd.logged)}, plus ${fmtPct(mtd.pad - 1)} for spend the usage tables miss`);
+    lines.push(mtd.pad > 1
+      ? `• Logged ${fmtUsd(mtd.logged)}, plus ${fmtPct(mtd.pad - 1)} for spend the usage tables miss`
+      : '• Logged by the agents and the dashboard, no pad');
   }
   if (problems.length) lines.push('', `⚠️ Sources unreachable: ${problems.join(' | ')}`);
   return lines;
@@ -15790,8 +15818,8 @@ function icmDailySpendLines({ date, agents, mtd, problems = [] }) {
 // ── end ICM pure block ──────────────────────────────────────────────────────
 
 // agent_activity is shared: Kai (ng-automation) logs its llm_call rows there
-// too with agent='kai', so every read filters by agent or Kai's spend would
-// be counted as Max's.
+// too with agent='kai', and the dashboard its own with agent='dash' (dash #828),
+// so every read filters by agent or their spend would be counted as Max's.
 async function icmAgentAggregates(agent, sinceIso, untilIso) {
   if (!portalPg) throw new Error('PORTAL_READONLY_DATABASE_URL not set');
   const { rows } = await portalPg.query(`
@@ -15917,17 +15945,17 @@ async function runIcmCostReport(correlationId) {
 cron.schedule('45 7 * * 3', wrapCronJob('runIcmCostReport', async (c) => { await runIcmCostReport(c); }), { timezone: 'America/Costa_Rica' });
 
 // API budget headroom alert. Zero LLM calls. Sums month-to-date spend from the
-// same usage tables as the cost report, pads it for spend those tables miss
-// (Sep 2026: the tables caught ~80% of the Console total; Dec 2026 only 63% when the
-// Console limit was hit, so default pad 1.6; the numbers are in the PR), and alerts
+// same usage tables as the cost report plus the dashboard's own calls (agent
+// 'dash'), pads it up to December 2026 for spend those tables missed
+// (icmUnloggedPad; no pad from January 2027), and alerts
 // Ron + #ng-pm-agent once per threshold per month. Unset MONTHLY_API_BUDGET_USD
 // = disabled. Recipe criteria: silent below 60%; each threshold posts at most
 // once a month; an unreachable source is named in the alert, never skipped.
 async function runApiBudgetCheck(correlationId) {
   const budget = Number(process.env.MONTHLY_API_BUDGET_USD || 0);
   if (!(budget > 0)) { console.log('API budget check: MONTHLY_API_BUDGET_USD not set, skipping'); return; }
-  const pad = Number(process.env.API_BUDGET_UNLOGGED_PAD || 1.6);
   const now = new Date();
+  const pad = icmUnloggedPad(now, process.env);
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
   const parts = [];
   const problems = [];
@@ -15936,6 +15964,7 @@ async function runApiBudgetCheck(correlationId) {
   };
   await add('Max', () => icmAgentAggregates('max', monthStart, now.toISOString()));
   await add('Kai', () => icmAgentAggregates('kai', monthStart, now.toISOString()));
+  await add('Dashboard', () => icmAgentAggregates('dash', monthStart, now.toISOString()));
   await add('AXON chat', () => icmLlmUsageRows(axonSupabase, monthStart));
   await add('AXON factory', () => icmFactoryRows(monthStart));
   await add('REVI', () => icmLlmUsageRows(reviSupabase, monthStart));
@@ -15955,7 +15984,7 @@ async function runApiBudgetCheck(correlationId) {
 
   const lines = [
     `\`API BUDGET\` ${hit >= 1 ? '🚨' : '⚠️'} ${fmtPct(est / budget)} of the ${fmtUsd(budget)} monthly budget used (${month})`,
-    `• Estimated spend: ${fmtUsd(est)} (logged ${fmtUsd(logged)} + ${fmtPct(pad - 1)} for spend the tables miss)`,
+    `• ${pad > 1 ? 'Estimated spend' : 'Spend'}: ${fmtUsd(est)} (${icmLoggedLine(logged, pad)})`,
     `• On pace for ${fmtUsd(icmMonthProjection(est, now))} by month end`,
     `• By agent: ${parts.sort((a, b) => b.usd - a.usd).map((p) => `${p.label} ${fmtUsd(p.usd)}`).join(' · ')}`,
     hit >= 1
@@ -15999,6 +16028,7 @@ async function runDailySpendPost(correlationId) {
   };
   await add('Max', () => icmAgentAggregates('max', w.yStart, w.yEnd), () => icmAgentAggregates('max', w.priorStart, w.yStart));
   await add('Kai', () => icmAgentAggregates('kai', w.yStart, w.yEnd), () => icmAgentAggregates('kai', w.priorStart, w.yStart));
+  await add('Dashboard', () => icmAgentAggregates('dash', w.yStart, w.yEnd), () => icmAgentAggregates('dash', w.priorStart, w.yStart));
   await add('AXON', async () => [
     ...(await icmLlmUsageRows(axonSupabase, w.yStart, w.yEnd)),
     ...(await icmFactoryRows(w.yStart, w.yEnd)).map((r) => ({ ...r, site: 'factory' })),
@@ -16011,11 +16041,12 @@ async function runDailySpendPost(correlationId) {
   // Month to date matches runApiBudgetCheck: UTC month, same pad.
   let mtd = null;
   try {
-    const pad = Number(process.env.API_BUDGET_UNLOGGED_PAD || 1.6);
+    const pad = icmUnloggedPad(now, process.env);
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
     const rows = [
       ...(await icmAgentAggregates('max', monthStart, now.toISOString())),
       ...(await icmAgentAggregates('kai', monthStart, now.toISOString())),
+      ...(await icmAgentAggregates('dash', monthStart, now.toISOString())),
       ...(await icmLlmUsageRows(axonSupabase, monthStart)),
       ...(await icmFactoryRows(monthStart)),
       ...(await icmLlmUsageRows(reviSupabase, monthStart)),
