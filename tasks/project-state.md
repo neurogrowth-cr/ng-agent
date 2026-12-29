@@ -2159,3 +2159,11 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Limits unchanged.** One question per outcome (ask marker), nothing older than 14 days, 5 per closer.
 - **Tests.** `test/lost-reason-fill.test.js`, 39. Dry run on real data: 0 to fill, 1 outcome would be asked about.
 - **To see.** The first real question, expected on the next 16:00 CR run, and its answer by tap.
+
+## 2026-12-29: the API budget alert counts the dashboard, no pad from January 2027 (#721)
+
+- **Why.** Read against the Console on 2026-12-27, most of the 37% the usage tables missed was the dashboard's own API key, which logged nothing. It logs since 2026-12-28 (dash #828, agent `dash` in `agent_activity`). Ron, 2026-12-29: "Update Max's alert".
+- **Change.** `runApiBudgetCheck` and `runDailySpendPost` read `icmAgentAggregates('dash', ...)` as a line named Dashboard. `ICM_MODEL_RATES` has `claude-opus-5-5` and `claude-sonnet-5-5`, the same rates as dash `src/lib/llm/pricing.ts`.
+- **Pad.** `icmUnloggedPad(now, env)`: months up to December 2026 keep `API_BUDGET_UNLOGGED_PAD` (default 1.6); from 2027-01-01 UTC there is none unless `API_BUDGET_PAD` sets one. Without a pad the alert says "Spend" and "logged by the agents and the dashboard, no pad". No env var was changed.
+- **Tests.** `test/icm-cost-report.test.js`, 16 new checks (section 7); all 133 test files green; CI `checks` green on #721.
+- **To see.** The first January check (2027-01-01, 9 AM CR) with no pad, and January's logged total against the Console. The Dec 18 day on Max's key and two days on REVI's key still have no known cause.
