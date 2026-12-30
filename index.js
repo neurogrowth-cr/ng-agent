@@ -7756,12 +7756,85 @@ function classifyMissingRecordings({ held, ledgerRows, outcomeApptIds = [] }) {
   const ambiguous = missing.filter(a => !happened.includes(a));
   return { warmingUp: false, missing, happened, ambiguous };
 }
+// A logged outcome proves the call took place, except the ones that say it did
+// not: no_show and rescheduled outcomes, and a loss whose reason is no_show or
+// canceled (Ron, 2026-12-23). Those are evidence of the opposite.
+const OUTCOMES_CALL_NOT_HELD = new Set(['no_show', 'rescheduled']);
+function outcomeProvesCall(row) {
+  const o = String((row && row.outcome) || '').toLowerCase();
+  if (!o || OUTCOMES_CALL_NOT_HELD.has(o)) return false;
+  const r = String((row && row.lost_reason) || '').toLowerCase();
+  return r !== 'no_show' && r !== 'canceled';
+}
+
+// Who hears about a call that took place and was not recorded (Ron,
+// 2026-12-30). Before this, every miss went to Ron every morning, proven or
+// not, and he could fix none of them. Now:
+//   - the closer is told once per call, about their own sales calls only;
+//   - Ron hears only when that closer has `threshold` or more such calls in the
+//     window, and only on a run that found a new one;
+//   - a call with nobody else to tell (no Slack mapping, a fulfilment check-in,
+//     or Ron's own call) still goes to Ron, once.
+// A booking with no proof the call happened produces nothing here: the outcome
+// reminder already chases the closer for it.
+// `told` is the set of appointment ids already reported.
+const MISSING_REC_RON_THRESHOLD = 3;
+function planMissingRecordingNotices({ happened, trackOf, slackIdFor, told, ronSlackId, threshold = MISSING_REC_RON_THRESHOLD }) {
+  const byCloser = {};
+  const toRon = [];
+  for (const a of happened || []) {
+    const isNew = !(told && told.has(a.ghl_appointment_id));
+    const slackId = trackOf(a) === 'sales' ? (slackIdFor(a.assigned_user_id) || null) : null;
+    if (!slackId || slackId === ronSlackId) { if (isNew) toRon.push(a); continue; }
+    const g = byCloser[slackId] || (byCloser[slackId] = { slackId, fresh: [], total: 0 });
+    g.total += 1;
+    if (isNew) g.fresh.push(a);
+  }
+  const closerDMs = Object.values(byCloser).filter(g => g.fresh.length);
+  return { closerDMs, repeats: closerDMs.filter(g => g.total >= threshold), toRon };
+}
+
+function missingRecordingWhen(startISO, lang) {
+  // Postgres can print an offset as "+00", which Date.parse refuses.
+  const ms = Date.parse(String(startISO || '').replace(/([+-]\d{2})$/, '$1:00'));
+  if (!Number.isFinite(ms)) return String(startISO || '').slice(0, 10);
+  return new Intl.DateTimeFormat(lang === 'en' ? 'en-US' : 'es-CR', {
+    day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'America/Costa_Rica',
+  }).format(new Date(ms));
+}
+
+// The closer's message. One line per call, never a cause it cannot know.
+function buildMissingRecordingDM({ appts, lang }) {
+  const rows = (appts || []).map(a => {
+    const title = String(a.title || '').trim();
+    return '• ' + missingRecordingWhen(a.start_time, lang) + (title ? ': ' + title : '');
+  });
+  const n = rows.length;
+  if (lang === 'en') {
+    return [
+      '🎥 *' + (n === 1 ? '1 call of yours has' : n + ' calls of yours have') + ' no recording.*',
+      'The call took place (it has a logged outcome or is marked as attended), but Fathom did not record it:',
+      rows.join('\n'),
+      'Please check that Fathom is joining your calls. With no recording there is no REVI analysis and no coaching for that call.',
+    ].join('\n');
+  }
+  return [
+    '🎥 *' + (n === 1 ? '1 llamada tuya no tiene' : n + ' llamadas tuyas no tienen') + ' grabación.*',
+    'La llamada se hizo (tiene resultado registrado o está marcada como asistida), pero Fathom no la grabó:',
+    rows.join('\n'),
+    'Revisa que Fathom esté entrando a tus llamadas. Sin grabación no hay análisis de REVI ni coaching de esa llamada.',
+  ].join('\n');
+}
 // END REVI CROSS-CHECK PURE HELPERS
+
+// One marker per call already reported as unrecorded, so nobody is told twice.
+const MISSING_REC_MARKER_PREFIX = 'revi-missing-rec:';
 
 async function runReviCrossChecks(_correlationId, { dryRun = false } = {}) {
   const alerts = [];
   const alertKinds = [];
   const missingApptIds = []; // feeds the dedup key — see the bottom of this function
+  const toldToRonIds = [];   // missing-recording calls Ron is told about, marked once the DM is out
 
   // REVI's poller heartbeat — single row, written every poll cycle (~12 min).
   // Absent until ng-revi's heartbeat deploy lands; treat any read failure the same.
@@ -7904,8 +7977,14 @@ async function runReviCrossChecks(_correlationId, { dryRun = false } = {}) {
   // CANNOT distinguish "call happened, recorder was off" from "unmarked
   // no-show". So the alert asks revops_sales_outcomes: an appointment with a
   // logged outcome demonstrably happened, which makes its missing recording
-  // real. Without one it stays ambiguous, and the alert says so rather than
-  // asserting a cause.
+  // real. Without one it stays ambiguous.
+  //
+  // WHO HEARS (Ron, 2026-12-30): for 60 days this went to Ron every weekday,
+  // proven or not, 40 times, and half of them could assert nothing. Now only a
+  // proven miss is reported, to the closer who can fix it, once per call. Ron
+  // hears when a closer reaches 3 in the window or when there is nobody else to
+  // tell (planMissingRecordingNotices). An unproven booking is left to the
+  // outcome reminder.
   let taxonomy = null;
   try { taxonomy = await reviGetCalendarTaxonomy(); }
   catch (te) { console.warn('REVI calendar taxonomy read failed (skipping missing-recordings check):', te.message); }
@@ -7935,67 +8014,87 @@ async function runReviCrossChecks(_correlationId, { dryRun = false } = {}) {
 
         if (missing.length) {
           // Did the call demonstrably happen? portal keys outcomes on its own
-          // appointment id, so map GHL id -> portal id first.
-          let outcomeFor = new Set();
+          // appointment id, so map GHL id -> portal id first. Proof is a logged
+          // outcome that is not a no-show (outcomeProvesCall) or the
+          // appointment marked attended.
+          let provenFor = new Set();
           try {
             const ghlIds = missing.map(a => a.ghl_appointment_id);
             const { data: portalAppts } = await portalSupabase
-              .from('revops_appointments').select('id, ghl_appointment_id').in('ghl_appointment_id', ghlIds);
+              .from('revops_appointments').select('id, ghl_appointment_id, attended').in('ghl_appointment_id', ghlIds);
             const portalIds = (portalAppts || []).map(a => a.id);
+            const backToGhl = Object.fromEntries((portalAppts || []).map(a => [a.id, a.ghl_appointment_id]));
+            for (const a of portalAppts || []) if (a.attended === true) provenFor.add(a.ghl_appointment_id);
             if (portalIds.length) {
               const { data: outcomes } = await portalSupabase
-                .from('revops_sales_outcomes').select('appointment_id, outcome').in('appointment_id', portalIds);
-              const withOutcome = new Set((outcomes || []).map(o => o.appointment_id));
-              const backToGhl = Object.fromEntries((portalAppts || []).map(a => [a.id, a.ghl_appointment_id]));
-              outcomeFor = new Set([...withOutcome].map(id => backToGhl[id]).filter(Boolean));
+                .from('revops_sales_outcomes').select('appointment_id, outcome, lost_reason').in('appointment_id', portalIds);
+              for (const o of outcomes || []) {
+                if (outcomeProvesCall(o) && backToGhl[o.appointment_id]) provenFor.add(backToGhl[o.appointment_id]);
+              }
             }
-          } catch (oe) { console.warn('outcome enrichment failed (alert will stay ambiguous):', oe.message); }
+          } catch (oe) { console.warn('outcome enrichment failed (no missing-recording notice this run):', oe.message); }
 
-          const { happened: confirmedHappened, ambiguous } =
-            classifyMissingRecordings({ held, ledgerRows: ledger7, outcomeApptIds: [...outcomeFor] });
+          const { happened, ambiguous } =
+            classifyMissingRecordings({ held, ledgerRows: ledger7, outcomeApptIds: [...provenFor] });
+          console.log(`missing-recordings: ${missing.length} booked call(s) with no recording, ${happened.length} proven to have happened, ${ambiguous.length} unproven (left to the outcome reminder).`);
 
-          // Split by track: an unrecorded SALES call costs coaching and pipeline
-          // truth, an unrecorded CHECK-IN means a client silently gets no report.
-          // Different follow-up, so they must not be pooled into one number.
-          const trackOf = a => (taxonomy.byCalendar.get(a.calendar_id) || {}).track || 'unknown';
-          const groupLines = (rows) => {
-            const byPerson = {};
-            for (const a of rows) {
-              const who = resolveSalesMember(a.assigned_user_id) || a.assigned_user_id || 'unassigned';
-              (byPerson[who] = byPerson[who] || []).push(a);
-            }
-            return Object.entries(byPerson).map(([who, rs]) => {
-              const days = [...new Set(rs.map(r => String(r.start_time).slice(0, 10)))].sort().join(', ');
-              const where = [...new Set(rs.map(r => (taxonomy.byCalendar.get(r.calendar_id) || {}).calendar_name || r.calendar_id))].join(', ');
-              return `• *${who}* — ${rs.length} on ${days} (${where})`;
+          if (happened.length) {
+            const trackOf = a => (taxonomy.byCalendar.get(a.calendar_id) || {}).track || 'unknown';
+            const calName = a => (taxonomy.byCalendar.get(a.calendar_id) || {}).calendar_name || a.calendar_id;
+            const dayOf = a => String(a.start_time).slice(0, 10);
+            const told = new Set();
+            const { data: toldRows, error: toldErr } = await supabase.from('agent_knowledge').select('key')
+              .in('key', happened.map(a => MISSING_REC_MARKER_PREFIX + a.ghl_appointment_id));
+            if (toldErr) throw new Error('agent_knowledge read failed: ' + toldErr.message);
+            for (const r of toldRows || []) told.add(String(r.key).slice(MISSING_REC_MARKER_PREFIX.length));
+
+            const plan = planMissingRecordingNotices({
+              happened, trackOf, told, ronSlackId: RON_SLACK_ID,
+              slackIdFor: (id) => {
+                const k = String(id || '');
+                if (!k || departedMember(k)) return null;
+                return CLOSER_SLACK[k] || CLOSER_SLACK[k.toLowerCase()] || GHL_TO_SLACK[k.toLowerCase()] || null;
+              },
             });
-          };
-          const salesMissing = missing.filter(a => trackOf(a) === 'sales');
-          const fulfilMissing = missing.filter(a => trackOf(a) === 'fulfilment');
 
-          alertKinds.push('missing-recordings');
-          missingApptIds.push(...missing.map(a => a.ghl_appointment_id));
-          const parts = [`🎥 *${missing.length} booked call(s) have no Fathom recording.*`];
-          if (salesMissing.length) {
-            parts.push(`*Sales — ${salesMissing.length}:*\n` + groupLines(salesMissing).join('\n'));
+            const ronLines = [];
+            for (const g of plan.closerDMs) {
+              const lang = outcomeList.listLang(g.slackId, RON_SLACK_ID);
+              const who = resolveSalesMember(g.fresh[0].assigned_user_id);
+              if (dryRun) {
+                console.log(`missing-recordings [dry-run]: would tell ${who} about ${g.fresh.length} call(s); ${g.total} in the window.`);
+              } else {
+                try {
+                  await slack.client.chat.postMessage({ channel: g.slackId, text: buildMissingRecordingDM({ appts: g.fresh, lang }) });
+                  for (const a of g.fresh) {
+                    await upsertKnowledge('alert', MISSING_REC_MARKER_PREFIX + a.ghl_appointment_id, `closer|${new Date().toISOString()}`, 'revi-cross-check');
+                  }
+                } catch (de) {
+                  // Not marked, so the next run tries again.
+                  console.warn(`missing-recordings: could not tell ${who}: ${de.message}`);
+                  continue;
+                }
+              }
+              if (g.total >= MISSING_REC_RON_THRESHOLD) {
+                const days = [...new Set(happened
+                  .filter(a => trackOf(a) === 'sales' && resolveSalesMember(a.assigned_user_id) === who).map(dayOf))].sort().join(', ');
+                ronLines.push(`• *${who}*: ${g.total} calls that took place in the last 7 days have no Fathom recording (${days}). Told by DM.`);
+                missingApptIds.push(...g.fresh.map(a => a.ghl_appointment_id));
+              }
+            }
+            if (plan.toRon.length) {
+              for (const a of plan.toRon) {
+                const who = resolveSalesMember(a.assigned_user_id) || 'unassigned';
+                ronLines.push(`• *${who}*: ${dayOf(a)} (${calName(a)}), the call took place and has no Fathom recording. Nobody else could be told.`);
+              }
+              missingApptIds.push(...plan.toRon.map(a => a.ghl_appointment_id));
+              toldToRonIds.push(...plan.toRon.map(a => a.ghl_appointment_id));
+            }
+            if (ronLines.length) {
+              alertKinds.push('missing-recordings');
+              alerts.push('🎥 *Calls that took place and were not recorded.*\n' + ronLines.join('\n'));
+            }
           }
-          if (fulfilMissing.length) {
-            parts.push(
-              `*Fulfilment — ${fulfilMissing.length}:* a client check-in with no recording means that client gets NO report and nobody finds out.\n`
-              + groupLines(fulfilMissing).join('\n'));
-          }
-          if (confirmedHappened.length) {
-            parts.push(`${confirmedHappened.length} of these have a logged outcome (or are marked \`showed\`) — those calls demonstrably happened, so the recording is genuinely missing. Check whether the recorder joined.`);
-          }
-          if (fulfilMissing.length && !confirmedHappened.length) {
-            // Outcomes only exist for sales calls, so a fulfilment miss can never
-            // be corroborated that way. Say so rather than implying it was checked.
-            parts.push('Fulfilment bookings carry no sales outcome to corroborate against, so those stay ambiguous until someone confirms the call happened.');
-          }
-          if (ambiguous.length) {
-            parts.push(`${ambiguous.length} have no logged outcome. GHL still shows them \`confirmed\`, but in this location that is the BOOKING status — set at booking time and rarely updated — so it cannot tell an unrecorded call from an unmarked no-show. Logging the outcome resolves it either way.`);
-          }
-          alerts.push(parts.join('\n'));
         }
       }
     } catch (me) { console.warn('missing-recordings check failed:', me.message); }
@@ -8094,6 +8193,9 @@ async function runReviCrossChecks(_correlationId, { dryRun = false } = {}) {
   const message = `*REVI HEALTH CHECK*\n\n${alerts.join('\n\n')}`;
   await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text: message });
   await upsertKnowledge('alert', dedupKey, message, 'revi-cross-check');
+  for (const id of toldToRonIds) {
+    await upsertKnowledge('alert', MISSING_REC_MARKER_PREFIX + id, `ron|${new Date().toISOString()}`, 'revi-cross-check');
+  }
   console.log(`REVI cross-checks: ${alerts.length} alert(s) DMed to Ron.`);
   return { alerts };
 }
