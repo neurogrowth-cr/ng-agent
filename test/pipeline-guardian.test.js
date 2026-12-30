@@ -43,7 +43,13 @@ check('no sales card skips', pg.guardianScreen(convo({ opportunities: [] }), { n
 check('webinar registrant without a card skips', pg.guardianScreen(convo({ tags: ['webinar 2026-10-27'], opportunities: [] }), { now: NOW, clientEmails: CLIENTS }).reason, 'webinar');
 check('ig guide held skips', pg.guardianScreen(convo(), { now: NOW, clientEmails: CLIENTS, igHeld: new Set(['c1']) }).reason, 'ig_guide_held');
 check('silent lead (team spoke last, 5 days ago) is still kept', pg.guardianScreen(convo({ lastMessageDirection: 'outbound', lastMessageDate: NOW - 5 * DAY }), { now: NOW, clientEmails: CLIENTS }).keep, true);
-check('Hot Strike is in the population', pg.guardianScreen(convo({ opportunities: [opp(S.HOT_STRIKE)] }), { now: NOW, clientEmails: CLIENTS }).keep, true);
+// Ron, 2026-12-30: Hot Strike is Sebastián's, hand picked for real signal. Max stays out.
+check('Hot Strike is out of the population', pg.guardianScreen(convo({ opportunities: [opp(S.HOT_STRIKE)] }), { now: NOW, clientEmails: CLIENTS }).reason, 'hot_strike');
+check('Hot Strike wins over a second card in a strike stage', pg.guardianScreen(convo({ opportunities: [opp(S.STRIKE_1), opp(S.HOT_STRIKE)] }), { now: NOW, clientEmails: CLIENTS }).reason, 'hot_strike');
+check('a closed Hot Strike card does not hold the lead', pg.guardianScreen(convo({ opportunities: [opp(S.STRIKE_1), { ...opp(S.HOT_STRIKE), status: 'lost' }] }), { now: NOW, clientEmails: CLIENTS }).keep, true);
+check('Hot Strike is not a guardian stage', pg.GUARDIAN_STAGE_IDS.includes(S.HOT_STRIKE), false);
+check('inHotStrike reads the cards the send path gets (id and stage only)', pg.inHotStrike([{ id: 'o1', pipelineStageId: S.HOT_STRIKE }]), true);
+check('inHotStrike: no card, no hold', pg.inHotStrike([{ id: 'o1', pipelineStageId: S.STRIKE_2 }]) || pg.inHotStrike(null), false);
 check('an SMS inbound is another channel', pg.guardianScreen(convo({ lastMessageType: 'TYPE_SMS' }), { now: NOW, clientEmails: CLIENTS }).reason, 'other_channel');
 
 // ── window rules per channel ──
@@ -133,6 +139,7 @@ check('row 9: Instagram lead with a phone → no ask', dec({ analysis: igWaiting
 // Ron, 2026-12-08: a lead who wrote still waits after Meta's window closes, so it is a signal, not a silent skip.
 check('reply window closed, no email → signal window_closed', kindStep(dec({ analysis: analysisFor([inMsg(25 * H, 'Hola, me interesa')]), intent: 'interested', contact: {} })), ['signal', 'signal', 'window_closed', 'whatsapp']);
 check('a burst still settling waits', dec({ analysis: analysisFor([inMsg(MIN, 'Hola')]), intent: 'interested' }).reason, 'settling');
+check('Hot Strike never gets an action', dec({ intent: 'interested', stageId: S.HOT_STRIKE }).reason, 'hot_strike');
 check('Call Booked never gets an action', dec({ intent: 'interested', stageId: S.CALL_BOOKED }).reason, 'call_booked_or_later');
 
 // ── validateDraft (4a) ──
