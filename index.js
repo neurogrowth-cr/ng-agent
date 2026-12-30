@@ -25036,7 +25036,7 @@ console.log('Registered static cron: Instagram guide replies (*/5 * * * *)');
 
 // ─── PIPELINE GUARDIAN (phase A: draft, Sebastián approves) ─────────────────
 // Max reads every inbound message and every silence on the Appointment Setting
-// pipeline (New Lead to Strike 3 plus Hot Strike), drafts the next reply or
+// pipeline (New Lead to Strike 3; never Hot Strike, Ron 2026-12-30), drafts the next reply or
 // strike in usted, and DMs Sebastián a one-tap card: ✅ sends through GHL on the
 // lead's channel (his thread reply, if any, is sent instead of the draft), ❌
 // discards. Leads that need a person (call request, question outside the FAQ,
@@ -25881,6 +25881,20 @@ async function guardianSendApproved(actionId, { channel, ts, actor }) {
   if (row.window_closes_at && Date.parse(row.window_closes_at) <= now) {
     await expire('La ventana de Meta ya cerró (ventana cerrada): Meta no deja enviar texto libre');
     return;
+  }
+  // Hot Strike is Sebastián's (Ron, 2026-12-30): a card drafted before he moved
+  // the lead there never goes out on Max's own timer. His own ✅ still sends.
+  // A failed stage read holds the send (fail closed), like a failed thread read:
+  // the card stays with Sebastián.
+  if (GUARDIAN_AUTO_ACTORS.has(actor)) {
+    let hot = false;
+    try { hot = guardian.inHotStrike(await ghlOpenSalesOpps(row.contact_id)); }
+    catch (err) {
+      await supabase.from('guardian_actions').update({ status: 'drafted', last_error: `stage read: ${err.message.slice(0, 200)}`, updated_at: nowIso() }).eq('id', actionId);
+      await guardianThreadReply(channel, ts, `⚠️ No pude leer la etapa del prospecto en GHL (${err.message.slice(0, 120)}). No envié nada: marque ✅ para enviarla usted.`);
+      return;
+    }
+    if (hot) { await expire('El prospecto está en Hot Strike: lo lleva Sebastián'); return; }
   }
   // Live thread check (4d): never a second message while ours is the newest
   // for a reply, never answer what a person already answered, never chase a

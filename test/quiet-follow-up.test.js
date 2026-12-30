@@ -33,6 +33,8 @@ check('screen: older than 45 days', q.screen(convo({ lastInboundWhatsappMessageD
 check('screen: lastManualMessageDate is the lead\'s, never a filter', q.screen(convo({ lastManualMessageDate: NOW - 4 * DAY }), NOW).keep, true);
 check('screen: lead spoke last is the guardian\'s', q.screen(convo({ lastMessageDirection: 'inbound' }), NOW).reason, 'lead_spoke_last');
 check('screen: booked card', q.screen(convo({ opportunities: [{ pipelineId: 'KH1IQuaN8aNB1lfRpvP4', status: 'open', pipelineStageId: BOOKED }] }), NOW).reason, 'booked_or_later');
+check('screen: Hot Strike is Sebastián\'s', q.screen(convo({ opportunities: [{ pipelineId: 'KH1IQuaN8aNB1lfRpvP4', status: 'open', pipelineStageId: q.HOT_STRIKE_STAGE }] }), NOW).reason, 'hot_strike');
+check('screen: Hot Strike wins over a second card in a strike stage', q.screen(convo({ opportunities: [{ pipelineId: 'KH1IQuaN8aNB1lfRpvP4', status: 'open', pipelineStageId: '92245916-0622-4f46-aabc-6091b8af5fc0' }, { pipelineId: 'KH1IQuaN8aNB1lfRpvP4', status: 'open', pipelineStageId: q.HOT_STRIKE_STAGE }] }), NOW).reason, 'hot_strike');
 check('screen: no sales card is still kept', q.screen(convo({ opportunities: [] }), NOW).keep, true);
 
 // ── threadState ──
