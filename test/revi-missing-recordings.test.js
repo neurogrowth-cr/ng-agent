@@ -23,7 +23,7 @@ const block = SRC.slice(
   SRC.indexOf('// Pure: decide which booked calls are genuinely missing'),
   SRC.indexOf('// END REVI CROSS-CHECK PURE HELPERS'),
 );
-const { classifyMissingRecordings } = new Function(`${block}; return { classifyMissingRecordings };`)();
+const { classifyMissingRecordings, outcomeProvesCall, planMissingRecordingNotices, buildMissingRecordingDM } = new Function(`${block}; return { classifyMissingRecordings, outcomeProvesCall, planMissingRecordingNotices, buildMissingRecordingDM };`)();
 
 const cases = [];
 const check = (name, got, want) => cases.push({ name, ok: JSON.stringify(got) === JSON.stringify(want), got, want });
@@ -116,6 +116,72 @@ check('a fulfilment miss cannot be corroborated by a sales outcome',
       outcomeApptIds: [] });
     return [r.happened.length, r.ambiguous.length]; })(),
   [0, 1]);
+
+// 10. WHO HEARS (Ron, 2026-12-30). A logged outcome proves the call happened,
+//     except the outcomes that say it did not.
+check('no_show, rescheduled and a no_show or canceled loss do not prove a call',
+  [{ outcome: 'won' }, { outcome: 'lost', lost_reason: 'budget' }, { outcome: 'Follow_Up' }, { outcome: 'no_show' },
+   { outcome: 'rescheduled' }, { outcome: 'lost', lost_reason: 'no_show' }, { outcome: 'disqualified', lost_reason: 'canceled' }, {}, null]
+    .map(outcomeProvesCall),
+  [true, true, true, false, false, false, false, false, false]);
+
+const JOSE = 'izLTA0jy5OrKyMvyItjV';
+const plan = (happened, told = [], extra = {}) => {
+  const r = planMissingRecordingNotices({
+    happened, told: new Set(told), ronSlackId: 'URON',
+    trackOf: a => a.track || 'sales',
+    slackIdFor: id => ({ [JOSE]: 'UJOSE', ronGhl: 'URON' }[id] || null),
+    ...extra,
+  });
+  return {
+    dms: r.closerDMs.map(g => [g.slackId, g.fresh.map(a => a.ghl_appointment_id), g.total]),
+    repeats: r.repeats.map(g => g.slackId),
+    toRon: r.toRon.map(a => a.ghl_appointment_id),
+  };
+};
+const call = (id, extra = {}) => ({ ghl_appointment_id: id, start_time: '2026-12-23T17:00:00+00', assigned_user_id: JOSE, ...extra });
+
+// 11. One proven miss goes to the closer, not to Ron.
+check('a single proven miss is the closer\'s to hear, and Ron hears nothing',
+  plan([call('a')]),
+  { dms: [['UJOSE', ['a'], 1]], repeats: [], toRon: [] });
+
+// 12. Told once: a call already reported produces no second message.
+check('a call already reported is not reported again',
+  plan([call('a'), call('b')], ['a', 'b']),
+  { dms: [], repeats: [], toRon: [] });
+
+// 13. Ron hears at three in the window, and only on a run that found a new one.
+check('three in the window with one new: the closer hears the new one, Ron hears the pattern',
+  plan([call('a'), call('b'), call('c')], ['a', 'b']),
+  { dms: [['UJOSE', ['c'], 3]], repeats: ['UJOSE'], toRon: [] });
+check('two in the window is not a pattern',
+  plan([call('a'), call('b')]).repeats,
+  []);
+
+// 14. Nobody else to tell: no Slack mapping, a fulfilment check-in, Ron's own call.
+check('an unmapped closer, a fulfilment check-in and Ron\'s own call go to Ron, once',
+  plan([call('u', { assigned_user_id: 'nobody' }), call('f', { track: 'fulfilment' }), call('r', { assigned_user_id: 'ronGhl' }), call('old', { assigned_user_id: 'nobody' })], ['old']),
+  { dms: [], repeats: [], toRon: ['u', 'f', 'r'] });
+
+// 15. The closer's message: Spanish by default, one line per call, no cause it cannot know.
+const dm = buildMissingRecordingDM({ appts: [call('a', { title: 'Demo Uno' }), call('b', { start_time: '2026-12-24T20:30:00+00' })], lang: 'es' });
+check('the closer message lists each call in Costa Rica time and keeps to what is known',
+  [dm.includes('2 llamadas tuyas no tienen grabación'), dm.includes(': Demo Uno'), /11:00/.test(dm), /2:30/.test(dm), dm.split('\n').filter(l => l.startsWith('• ')).length, /—|–/.test(dm)],
+  [true, true, true, true, 2, false]);
+check('one call reads in the singular, and English exists for a closer who uses it',
+  [buildMissingRecordingDM({ appts: [call('a')], lang: 'es' }).includes('1 llamada tuya no tiene grabación'),
+   buildMissingRecordingDM({ appts: [call('a')], lang: 'en' }).includes('1 call of yours has no recording')],
+  [true, true]);
+
+// 16. The wiring: nothing unproven reaches anyone, and a call is marked only after its message is out.
+const fn = SRC.slice(SRC.indexOf('async function runReviCrossChecks('), SRC.indexOf('// ── 7-day department metrics'));
+check('index.js reports proven misses only, marks after sending, and skips departed members',
+  [fn.includes('have no logged outcome'), fn.includes('booked call(s) have no Fathom recording.*'),
+   fn.includes('if (happened.length) {'), fn.includes('departedMember(k)'),
+   fn.indexOf('buildMissingRecordingDM({ appts: g.fresh, lang })') < fn.indexOf("`closer|${new Date().toISOString()}`"),
+   fn.indexOf('channel: RON_SLACK_ID, text: message') < fn.indexOf("`ron|${new Date().toISOString()}`")],
+  [false, false, true, true, true, true]);
 
 let failed = 0;
 for (const c of cases) {
