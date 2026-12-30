@@ -2186,3 +2186,12 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **State.** One private `agent_knowledge` row, `alert` / `meta-account-billing-state`. No amounts there or in `agent_activity`. No migration, no env var. It never writes to Meta.
 - **Verified.** `test/meta-account-watch.test.js`, whole suite and CI green. First live run 2026-12-30 07:45 CR read status 3 and the DM reached Ron.
 - **To see.** The daily reminder and the "active again" DM on the real account.
+
+## 2026-12-30: Max stays out of Hot Strike (#727)
+
+- **Why.** Ron, 2026-12-30: "Max should not be touching anything on Hot Strike stage, as those are hand picked by Sebastián for real signal." Until this change the guardian treated Hot Strike like Strike 1 to 3 (strikes on the cadence, re-nurture, replies and strikes on Max's own timer) and the went-quiet follow-up sent its templates there. Plan of record UPDATE 2026-12-30.
+- **What.** `GUARDIAN_STAGE_IDS` ends at Strike 3. `guardianScreen` and `decideAction` answer `hot_strike` (a reason of its own: the owner pass reads `call_booked_or_later` as "the lead booked"). `guardianSendApproved` reads the contact's open cards before an automatic send (`auto_2h`, `auto_15m`): a card drafted before the lead was moved to Hot Strike expires, and a failed stage read holds the send. `quietFollowUp.screen` drops any contact with an open Hot Strike card.
+- **Unchanged.** The strike mover and the backlog campaign never reached the stage. The hot reply alerts are not stage bound and still tell Sebastián when one of these leads writes. Sebastián's own ✅ on an old card still sends.
+- **Known edge.** A silent lead with two open cards, one in a strike stage and one in Hot Strike, can still get a draft card for Sebastián (the silent path knows only the card it came from). Nothing sends on its own for that lead.
+- **Verified.** `test/pipeline-guardian.test.js`, `test/quiet-follow-up.test.js`, whole suite and CI green. No migration, no env var.
+- **To see.** `hot_strike` in the skip counts of the first guardian run after the deploy.
