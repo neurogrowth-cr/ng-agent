@@ -2178,3 +2178,11 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **CI note.** The revert detector failed the PR at 54 deleted lines; the block was replaced on purpose, so the PR carries the `major-change` label. A rerun keeps the old labels: push again to re-read them.
 - **Tests.** `test/revi-missing-recordings.test.js`, 18. Real data on 2026-12-30: 5 booked calls with no recording, 0 proven, no message due.
 - **To see.** The first real DM to a closer.
+
+## 2026-12-30: Max tells Ron when Meta stops the ad account for a payment (#723)
+
+- **Why.** Meta stops every ad when a bill is not paid while the campaigns keep saying ACTIVE. On 2026-12-23 it happened at 7:40 PM CR and the first alert was the lead volume watchdog 22 hours later. Ron, 2026-12-30: "Sí, hazlo".
+- **What.** `runMetaAccountWatch`, `*/15 * * * *`, reads `account_status` and DMs Ron only (billing is his alone): when the ads stop, once a day from 9 AM CR while they stay stopped, and when the account is active again. One warning in the grace period (status 9), when ads still run. Three failed reads in a row send `CHECK BROKEN`. Rules and texts in `lib/metaAccountWatch.js`.
+- **State.** One private `agent_knowledge` row, `alert` / `meta-account-billing-state`. No amounts there or in `agent_activity`. No migration, no env var. It never writes to Meta.
+- **Verified.** `test/meta-account-watch.test.js`, whole suite and CI green. First live run 2026-12-30 07:45 CR read status 3 and the DM reached Ron.
+- **To see.** The daily reminder and the "active again" DM on the real account.
