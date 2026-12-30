@@ -2167,3 +2167,14 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Pad.** `icmUnloggedPad(now, env)`: months up to December 2026 keep `API_BUDGET_UNLOGGED_PAD` (default 1.6); from 2027-01-01 UTC there is none unless `API_BUDGET_PAD` sets one. Without a pad the alert says "Spend" and "logged by the agents and the dashboard, no pad". No env var was changed.
 - **Tests.** `test/icm-cost-report.test.js`, 16 new checks (section 7); all 133 test files green; CI `checks` green on #721.
 - **To see.** The first January check (2027-01-01, 9 AM CR) with no pad, and January's logged total against the Console. The Dec 18 day on Max's key and two days on REVI's key still have no known cause.
+
+## 2026-12-30: an unrecorded call goes to the closer, proven only (#724)
+
+- **Why.** Ron: the REVI HEALTH CHECK "booked call(s) have no Fathom recording" DM reached him every weekday, 40 times in 60 days, always this one alert. In 21 of the 40 no call was proven to have happened. He could fix none of them.
+- **Proven only.** In `runReviCrossChecks` Check 1b, a miss is reported when the call has a logged outcome that is not a no-show (`outcomeProvesCall`), or the portal appointment is `attended = true`, or GHL says `showed`, and `revi.call_ledger` has no row for it. An unproven booking produces nothing; the outcome reminder chases it. The run logs missing, proven and unproven counts.
+- **Who hears** (`planMissingRecordingNotices`). The closer by DM, once per call (`revi-missing-rec:<ghl appointment id>` in `agent_knowledge`, saved after the message is out), own sales calls only. Ron when a closer has 3 or more in the 7-day window (`MISSING_REC_RON_THRESHOLD`) on a run that found a new one, and when nobody else can be told: no Slack mapping, a fulfilment check-in, his own call, a departed member.
+- **Fix in passing.** A `no_show` or `rescheduled` outcome, or a loss with reason `no_show` or `canceled`, used to count as proof the call took place.
+- **Unchanged.** The other health checks (poller, feed, stuck drafts, usage telemetry, taxonomy drift) still DM Ron.
+- **CI note.** The revert detector failed the PR at 54 deleted lines; the block was replaced on purpose, so the PR carries the `major-change` label. A rerun keeps the old labels: push again to re-read them.
+- **Tests.** `test/revi-missing-recordings.test.js`, 18. Real data on 2026-12-30: 5 booked calls with no recording, 0 proven, no message due.
+- **To see.** The first real DM to a closer.
