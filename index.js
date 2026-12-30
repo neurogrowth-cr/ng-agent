@@ -1,6 +1,7 @@
 require('dotenv').config();
 const { logActivity, newCorrelationId } = require('./lib/activityLog');
 const leadVolume = require('./lib/leadVolume');
+const metaAccountWatch = require('./lib/metaAccountWatch');
 const icmCache = require('./lib/icmCache');
 const leadPostHeal = require('./lib/leadPostHeal');
 const firstTouchAdLib = require('./lib/firstTouchAd');
@@ -23511,6 +23512,70 @@ cron.schedule('5 * * * *', wrapCronJob('runLeadVolumeWatchdog', async (c) => { a
 console.log('Registered static cron: lead volume watchdog (5 * * * *)');
 // ─── end lead volume watchdog ───────────────────────────────────────────────
 
+// ─── META AD ACCOUNT BILLING WATCH ──────────────────────────────────────────
+// Meta stops every ad when a bill is not paid while the campaigns keep saying
+// ACTIVE. Reads the account status every 15 minutes and DMs Ron, only Ron
+// (billing is his alone): once when it changes, once a day while the ads stay
+// stopped, once when it is active again. Rules and texts: lib/metaAccountWatch.js.
+// Spec: ~/automations/ops/recipes/meta-account-billing-watch.md
+async function readMetaAccountStatus() {
+  const accountId = process.env.META_AD_ACCOUNT_ID;
+  const token     = process.env.META_ACCESS_TOKEN;
+  if (!accountId || !token) throw new Error('META_AD_ACCOUNT_ID or META_ACCESS_TOKEN is not set');
+  // Token in the header, so no error can carry it inside a URL.
+  const res = await fetch(`https://graph.facebook.com/v21.0/${accountId}?fields=account_status,balance,currency`, {
+    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20000),
+  });
+  return metaAccountWatch.parseReading(await res.json());
+}
+
+// Written directly, not through upsertKnowledge, which reports a failed save as
+// a string: an unsaved state would repeat the DM every 15 minutes.
+async function saveMetaAccountState(state) {
+  const { error } = await supabase.from('agent_knowledge').upsert({
+    category: 'alert', key: metaAccountWatch.STATE_KEY, value: JSON.stringify(state),
+    source: 'meta-account-watch', user_id: RON_SLACK_ID, visibility: 'private', updated_at: new Date().toISOString(),
+  }, { onConflict: 'category,key' });
+  if (error) throw new Error(`Meta account state write failed: ${error.message}`);
+}
+
+async function runMetaAccountWatch(correlationId, { now = Date.now() } = {}) {
+  const { data, error } = await supabase.from('agent_knowledge').select('value')
+    .eq('category', 'alert').eq('key', metaAccountWatch.STATE_KEY).maybeSingle();
+  if (error) throw new Error(`Meta account state read failed: ${error.message}`);
+  const prev = data ? JSON.parse(data.value) : null;
+
+  let reading = null;
+  let readError = null;
+  try { reading = await readMetaAccountStatus(); }
+  catch (err) { readError = String(err.message).slice(0, 300); }
+
+  const out = reading ? metaAccountWatch.decide(prev, reading, now) : metaAccountWatch.decideFailure(prev, now);
+  // Saved before the DM; put back if the DM fails, so the next run tries again.
+  await saveMetaAccountState(out.state);
+  if (out.kind) {
+    const text = metaAccountWatch.render(out.kind, { reading, state: out.state, wasSince: out.wasSince, now, error: readError });
+    try { await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text }); }
+    catch (err) {
+      if (prev) await saveMetaAccountState(prev);
+      else await supabase.from('agent_knowledge').delete().eq('category', 'alert').eq('key', metaAccountWatch.STATE_KEY);
+      throw new Error(`Meta account DM failed: ${err.message}`);
+    }
+  }
+  // No amounts here: agent_activity is read by the team's admin.
+  await logActivity({
+    event_type: 'audit', event_source: 'cron', action: 'meta_account_watch',
+    status: readError ? 'degraded' : metaAccountWatch.statusInfo(reading.status).level === 'ok' ? 'ok' : 'gap',
+    output: { account_status: reading ? reading.status : null, notified: out.kind },
+    error_message: readError, correlation_id: correlationId,
+  });
+  console.log(`Meta account watch: ${readError ? `read failed (${readError})` : `status ${reading.status}`}${out.kind ? `, sent ${out.kind}` : ''}`);
+}
+
+cron.schedule('*/15 * * * *', wrapCronJob('runMetaAccountWatch', async (c) => { await runMetaAccountWatch(c); }), { timezone: 'America/Costa_Rica' });
+console.log('Registered static cron: Meta ad account billing watch (*/15 * * * *)');
+// ─── end Meta ad account billing watch ──────────────────────────────────────
+
 // ─── HOT REPLY ALERTS + SOCIAL INTAKE GAP ───────────────────────────────────
 // Reads what leads wrote, not how long they waited. A buying signal with no team
 // reply pokes the assigned setter at 15 min and again at 2h (Mon to Sat, 8 AM to
@@ -27252,6 +27317,7 @@ const STATIC_CRON_SCHEDULES = {
   runCronLivenessAudit:         '30 7 * * *',
   runGhlWorkflowDriftCheck:     '45 7 * * *',
   runLeadVolumeWatchdog:        '5 * * * *',
+  runMetaAccountWatch:          '*/15 * * * *',
   runIgAdTextSweep:             '25 * * * *',
   runEmailReplyPoller:          '0 8-20 * * 1-5',
   runFulfillmentStandup:        '0 9 * * 1-5',
