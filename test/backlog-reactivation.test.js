@@ -312,6 +312,44 @@ check('all four stages are in scope', [S.INITIAL_CONTACT, S.STRIKE_1, S.STRIKE_2
   const k = await br.takeUntilCap(mixed, async (c) => c.kind, 5);
   check('cap: skips do not use a slot, short list ends early', [k.taken, k.skipped, k.examined], [2, 2, 4]);
   check('cap: default maxExamined is 4x the limit', (await br.takeUntilCap(allHeld, async (c) => c.kind, 10)).examined, 40);
+  // Stranded email leads go to WhatsApp (Ron, 2026-12-31).
+  {
+    const T = Date.parse('2026-12-31T15:30:00Z'), D = 24 * 3600 * 1000;
+    const at = T - 28 * D;
+    const S3 = 'e639662d-6b1b-42b5-a89d-7ebd70ca97e3';
+    const ct = (over = {}) => ({ tags: ['intake-done', 'Reactivacion-Email'], phone: '+50600000000', email: 'a@example.test', ...over });
+    const cardOk = { status: 'open', pipelineStageId: S3 };
+    const mail = (dir, daysAfter) => ({ messageType: 'TYPE_EMAIL', source: 'workflow', direction: dir, dateAdded: new Date(at + daysAfter * D).toISOString() });
+    const v = (o = {}) => br.emailFallbackVerdict({ at, now: T, messages: [mail('outbound', 0), mail('outbound', 3)], contact: ct(), card: cardOk, stranded: true, ...o });
+    check('stranded: emails went out, no close after 21 days, goes to WhatsApp', v(), 'whatsapp');
+    check('stranded: the same lead is NOT a fallback (email did leave)', v({ stranded: false }), 'sent');
+    check('stranded: under 21 days waits', v({ at: T - 20 * D, messages: [] }), 'too_soon');
+    check('stranded: a lead who answered the email stays with a person', v({ messages: [mail('inbound', 2)] }), 'in_conversation');
+    check('stranded: a WhatsApp from the lead stays with a person', v({ messages: [mail('outbound', 0), { messageType: 'TYPE_WHATSAPP', direction: 'inbound', dateAdded: new Date(at + 5 * D).toISOString() }] }), 'in_conversation');
+    check('stranded: closed, already on WhatsApp, blocked, no phone, no card',
+      [v({ contact: ct({ tags: ['reactivacion-email', 'reactivacion-cerrada'] }) }), v({ contact: ct({ tags: ['reactivacion-email', 'reactivacion-backlog'] }) }),
+        v({ contact: ct({ tags: ['reactivacion-email', 'guardian-off'] }) }), v({ contact: ct({ phone: '' }) }), v({ card: { status: 'abandoned', pipelineStageId: S3 } })],
+      ['already', 'already', 'blocked_tag', 'no_phone', 'no_open_card']);
+    check('stranded: an unread thread is never moved', v({ messages: null }), 'unread');
+    const run = (daysAgo, out) => ({ created_at: new Date(T - daysAgo * D).toISOString(), output: { mode: 'live', started_at: new Date(T - daysAgo * D).toISOString(), ...out } });
+    const rows = br.emailStrandedRows([
+      run(28, { tagged_email: ['a', 'b'] }), run(22, { tagged_email: ['c', 'a'] }), run(20, { tagged_email: ['young'] }),
+      run(5, { tagged_email: [], email_to_whatsapp: ['b'] }), { created_at: new Date(T - 30 * D).toISOString(), output: { mode: 'dry_run', tagged_email: ['dry'] } }, null,
+    ], T);
+    check('stranded rows: 21 days or more, live runs, not already moved, one a lead, oldest first', rows.map((r) => r.contactId), ['a', 'c']);
+    check('stranded rows: marked stranded with the first tag time', [rows[0].stranded, rows[0].at], [true, T - 28 * D]);
+    check('stranded rows: nothing in, nothing out', br.emailStrandedRows(null, T), []);
+    check('precheck: no card, closed card, other column, closed tag, already on WhatsApp, not in the track',
+      [br.strandedPrecheck(undefined), br.strandedPrecheck({ status: 'abandoned', pipelineStageId: S3, contact: ct() }), br.strandedPrecheck({ status: 'open', pipelineStageId: '8eff3fbb-3cc0-474f-bbe7-df4704e0a668', contact: ct() }),
+        br.strandedPrecheck({ ...cardOk, contact: ct({ tags: ['reactivacion-email', 'reactivacion-cerrada'] }) }), br.strandedPrecheck({ ...cardOk, contact: ct({ tags: ['reactivacion-email', 'reactivacion-backlog'] }) }), br.strandedPrecheck({ ...cardOk, contact: ct({ tags: [] }) })],
+      ['no_open_card', 'no_open_card', 'no_open_card', 'already', 'already', 'not_in_track']);
+    check('precheck: a stranded lead goes on to the thread read', br.strandedPrecheck({ ...cardOk, contact: ct() }), null);
+    const SRC5 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+    check('index: stranded leads use the fallback door and its daily limit', /for \(const row of paused \? \[\] : \[\.\.\.emailFallbackRows, \.\.\.emailStrandedRows\]\) \{\s*if \(emailToWhatsapp\.length >= limit\) break;/.test(SRC5), true);
+    check('index: the verdict knows the row is stranded', /stranded: !!row\.stranded \}\)/.test(SRC5), true);
+    check('index: the run log counts them', /email_stranded_to_whatsapp: strandedToWhatsapp/.test(SRC5), true);
+  }
+
   // Struck-out cards close as abandoned, never lost (Ron, 2026-12-30).
   check('struck out: closes as abandoned', [br.struckOutStatus(['intake-done', 'reactivacion-cerrada']), br.struckOutStatus(undefined)], ['abandoned', 'abandoned']);
   check('struck out: a held call keeps the card open', br.struckOutStatus(['Call-Showed', 'reactivacion-cerrada']), null);
