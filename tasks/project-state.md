@@ -2213,3 +2213,14 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - Kill switch: `LOST_SWEEP_MODE=off` (default `live`, `dry_run` counts only). No env var was set.
 - Recipe spec: `automations/ops/recipes/lost-status-sweep.md` (automations #68).
 - Not verified live: first run is Monday 2027-01-04.
+
+## 2026-12-31: an unanswered loss reason question gets one reminder, then Ron's weekly list (#734)
+
+- **Why.** Ron: with no tap on the question, nothing else happened. Asked once, blank for good, nobody told.
+- **Reminder.** `followUpLostReasonAsks` (index.js), called after the question step in `runLostReasonFill` (16:00 CR daily). Two business days after the question, Costa Rica calendar (`businessDaysBetween`), the closer gets a new DM with the same `lost_reason_ask` metadata and seeded reactions, so the reaction route saves the tap. Not a thread reply: the route reads the reacted message's metadata from channel history.
+- **Marker.** `lost-reason-ask:<appointment>` goes from `asked|<when>` to `reminded|<when>|<when asked>` right after the message is out. There is never a second reminder.
+- **Weekly list.** On the Monday run, Ron gets the outcomes already reminded and still blank, asked in the last 30 days, counted per closer. Once a week, key `lost-reason-ask-digest:<CR day>`.
+- **Answered ones drop out.** Each run reads the portal again and keeps only outcomes `needsReason` still accepts.
+- **Mode.** Dry unless `LOST_REASON_ASK_MODE=live` (it is live). Unmapped closers go through `reportUnmappedClosers`.
+- **Tests.** `test/lost-reason-fill.test.js`, 44. Real data on 2026-12-31: one open question, asked 2026-12-28, so one reminder is due on the next run.
+- **To see.** The first real reminder, a tap on it, and the first Monday list.
