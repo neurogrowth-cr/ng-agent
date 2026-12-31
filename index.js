@@ -28345,6 +28345,8 @@ async function runLostReasonFill(_correlationId) {
   console.log(lostReasonFill.summaryLine(tally, dryRun));
   try { await askClosersForLostReasons(items); }
   catch (e) { console.error('Lost reason ask failed:', e.message); }
+  try { await followUpLostReasonAsks(); }
+  catch (e) { console.error('Lost reason follow-up failed:', e.message); }
   return tally;
 }
 
@@ -28390,6 +28392,91 @@ async function askClosersForLostReasons(items) {
   }
   console.log(`Lost reason ask (LIVE): asked about ${sent} of ${asks.length} outcome(s).`);
   await reportUnmappedClosers('Lost reason ask', unmapped);
+}
+
+// A question with no answer (Ron, 2026-12-31): one reminder to the closer after
+// two business days, then Ron's Monday list of what is still open. The
+// reminder is a new message that carries the same metadata and reactions, so
+// the closer answers by tapping it. Rules in lib/lostReasonFill.js,
+// pickAskFollowUps. Dry unless LOST_REASON_ASK_MODE=live, like the question.
+async function followUpLostReasonAsks(now = Date.now()) {
+  const live = process.env.LOST_REASON_ASK_MODE === 'live';
+  const { data: rows, error } = await supabase.from('agent_knowledge').select('key, value')
+    .like('key', lostReasonFill.ASK_MARKER_PREFIX + '%').limit(1000);
+  if (error) throw new Error('agent_knowledge read failed: ' + error.message);
+  const markers = (rows || []).map((r) => ({ appointmentId: String(r.key).slice(lostReasonFill.ASK_MARKER_PREFIX.length), value: r.value }))
+    .filter((m) => lostReasonFill.parseAskMarker(m.value));
+  if (!markers.length) return;
+
+  // Which of them still have no reason, and what a message about each needs.
+  const open = new Map();
+  const ids = markers.map((m) => m.appointmentId);
+  for (let i = 0; i < ids.length; i += 100) {
+    const part = ids.slice(i, i + 100);
+    const { data: outcomes, error: oErr } = await portalSupabase.from('revops_sales_outcomes')
+      .select('appointment_id, outcome, lost_reason').in('appointment_id', part);
+    if (oErr) throw new Error('portal outcomes read failed: ' + oErr.message);
+    const blank = (outcomes || []).filter((o) => lostReasonFill.needsReason(o));
+    if (!blank.length) continue;
+    const { data: appts, error: aErr } = await portalSupabase.from('revops_appointments')
+      .select('id, scheduled_start, closer_id, prospect:prospect_id(full_name)').in('id', blank.map((o) => o.appointment_id));
+    if (aErr) throw new Error('portal appointments read failed: ' + aErr.message);
+    const apptById = new Map((appts || []).map((a) => [a.id, a]));
+    for (const o of blank) {
+      const a = apptById.get(o.appointment_id);
+      open.set(o.appointment_id, {
+        outcome: o.outcome, closerId: a?.closer_id || null,
+        prospectName: a?.prospect?.full_name || null, callAt: a?.scheduled_start || null,
+      });
+    }
+  }
+
+  const { remind, waiting } = lostReasonFill.pickAskFollowUps(markers, { now, open });
+  const slackIdFor = (id) => CLOSER_SLACK[id] || CLOSER_SLACK[String(id || '').toLowerCase()] || null;
+  const unmapped = {};
+  let reminded = 0;
+  for (const r of remind) {
+    const slackId = r.closerId ? slackIdFor(r.closerId) : null;
+    if (!slackId) { if (r.closerId) unmapped[r.closerId] = (unmapped[r.closerId] || 0) + 1; continue; }
+    if (!live) continue;
+    try {
+      // The question said why Max was asking; the reminder says the same.
+      const { data: fill } = await supabase.from('agent_knowledge').select('value').eq('key', lostReasonFill.MARKER_PREFIX + r.appointmentId).limit(1);
+      const status = fill && fill.length && lostReasonFill.markerState(fill[0].value) === 'unclear' ? 'unclear' : 'no_call';
+      const lang = outcomeList.listLang(slackId, RON_SLACK_ID);
+      const posted = await slack.client.chat.postMessage({
+        channel: slackId,
+        text: lostReasonFill.buildAskMessage({ prospectName: r.prospectName, callAt: r.callAt, outcome: r.outcome, status, lang, reminder: true }),
+        metadata: { event_type: lostReasonFill.ASK_EVENT, event_payload: { appointment_id: r.appointmentId, closer_slack_id: slackId, lang } },
+      });
+      await upsertKnowledge('process', lostReasonFill.ASK_MARKER_PREFIX + r.appointmentId, `reminded|${new Date(now).toISOString()}|${new Date(r.askedAt).toISOString()}`, 'lost-reason-ask');
+      for (const o of lostReasonFill.ASK_OPTIONS) {
+        await slack.client.reactions.add({ channel: posted.channel, timestamp: posted.ts, name: o.emoji }).catch(() => {});
+      }
+      reminded += 1;
+    } catch (e) {
+      console.warn(`Lost reason reminder: could not remind about ${r.appointmentId}: ${e.message}`);
+    }
+  }
+  console.log(`Lost reason reminder (${live ? 'LIVE' : 'DRY RUN'}): ${live ? reminded : remind.length} of ${remind.length} due; ${waiting.length} reminded earlier and still open.`);
+  if (live) await reportUnmappedClosers('Lost reason reminder', unmapped);
+
+  if (!waiting.length || lostReasonFill.crWeekday(now) !== lostReasonFill.ASK_DIGEST_WEEKDAY) return;
+  const digestKey = lostReasonFill.ASK_DIGEST_PREFIX + lostReasonFill.crDay(now);
+  const { data: sent, error: dErr } = await supabase.from('agent_knowledge').select('key').eq('key', digestKey).limit(1);
+  if (dErr) throw new Error('agent_knowledge read failed: ' + dErr.message);
+  if (sent && sent.length) return;
+  const byWho = {};
+  for (const w of waiting) {
+    const who = w.closerId ? resolveSalesMember(w.closerId) : 'Unknown';
+    const g = byWho[who] || (byWho[who] = { who, count: 0, oldestAskedAt: w.askedAt });
+    g.count += 1;
+    if (w.askedAt < g.oldestAskedAt) g.oldestAskedAt = w.askedAt;
+  }
+  const text = lostReasonFill.buildAskDigest({ rows: Object.values(byWho), lang: outcomeList.listLang(RON_SLACK_ID, RON_SLACK_ID) });
+  if (!live) { console.log('Lost reason digest (DRY RUN):\n' + text); return; }
+  await slack.client.chat.postMessage({ channel: RON_SLACK_ID, text });
+  await upsertKnowledge('process', digestKey, `sent|${waiting.length}`, 'lost-reason-ask');
 }
 
 // The closer's tap on a question (reaction Route -0.42). Only the closer who

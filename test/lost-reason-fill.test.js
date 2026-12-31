@@ -387,6 +387,76 @@ t('an outcome marked unclear on an earlier run is not read again but can still b
   assert.deepStrictEqual(pick(new Set(['a1'])), []);
 });
 
+t('an ask marker reads as asked or reminded, and anything else is not a marker', () => {
+  assert.deepStrictEqual(lr.parseAskMarker('asked|2026-12-28T22:00:02.940Z'), { status: 'asked', askedAt: Date.parse('2026-12-28T22:00:02.940Z'), remindedAt: null });
+  assert.deepStrictEqual(lr.parseAskMarker('reminded|2026-12-30T22:00:00.000Z|2026-12-28T22:00:02.940Z'),
+    { status: 'reminded', askedAt: Date.parse('2026-12-28T22:00:02.940Z'), remindedAt: Date.parse('2026-12-30T22:00:00.000Z') });
+  for (const v of ['asked|', 'reminded|2026-12-30T22:00:00Z', 'sent|3', '', null, undefined]) assert.strictEqual(lr.parseAskMarker(v), null);
+});
+
+t('business days are counted on the Costa Rica calendar and skip the weekend', () => {
+  const at = (s) => Date.parse(s);
+  // Asked Monday 16:00 CR (22:00 UTC).
+  assert.strictEqual(lr.businessDaysBetween(at('2026-12-28T22:00:00Z'), at('2026-12-28T23:00:00Z')), 0);
+  assert.strictEqual(lr.businessDaysBetween(at('2026-12-28T22:00:00Z'), at('2026-12-29T22:00:00Z')), 1);
+  assert.strictEqual(lr.businessDaysBetween(at('2026-12-28T22:00:00Z'), at('2026-12-30T22:00:00Z')), 2);
+  // Asked Friday: Saturday and Sunday do not count, Tuesday is the second day.
+  assert.strictEqual(lr.businessDaysBetween(at('2026-12-18T22:00:00Z'), at('2026-12-20T22:00:00Z')), 0);
+  assert.strictEqual(lr.businessDaysBetween(at('2026-12-18T22:00:00Z'), at('2026-12-21T22:00:00Z')), 1);
+  assert.strictEqual(lr.businessDaysBetween(at('2026-12-18T22:00:00Z'), at('2026-12-22T22:00:00Z')), 2);
+  // 03:00 UTC Tuesday is still Monday night in Costa Rica.
+  assert.strictEqual(lr.crDay(at('2026-12-29T03:00:00Z')), '2026-12-28');
+  assert.strictEqual(lr.crWeekday(at('2026-12-29T03:00:00Z')), 1);
+});
+
+t('one reminder after two business days, then the weekly list, and an answered question is left alone', () => {
+  const now = Date.parse('2026-12-30T22:00:00Z');
+  const open = new Map(['due', 'fresh', 'waiting', 'old'].map((id) => [id, { outcome: 'lost', closerId: 'c@example.com', prospectName: 'P', callAt: null }]));
+  const markers = [
+    { appointmentId: 'due', value: 'asked|2026-12-28T22:00:00.000Z' },
+    { appointmentId: 'fresh', value: 'asked|2026-12-29T22:00:00.000Z' },
+    { appointmentId: 'answered', value: 'asked|2026-12-20T22:00:00.000Z' },
+    { appointmentId: 'waiting', value: 'reminded|2026-12-23T22:00:00.000Z|2026-12-21T22:00:00.000Z' },
+    { appointmentId: 'answered2', value: 'reminded|2026-12-23T22:00:00.000Z|2026-12-21T22:00:00.000Z' },
+    { appointmentId: 'old', value: 'reminded|2026-11-05T22:00:00.000Z|2026-11-03T22:00:00.000Z' },
+    { appointmentId: 'due', value: 'not a marker' },
+  ];
+  const r = lr.pickAskFollowUps(markers, { now, open });
+  assert.deepStrictEqual(r.remind.map((x) => x.appointmentId), ['due']);
+  assert.deepStrictEqual(r.waiting.map((x) => x.appointmentId), ['waiting']);
+  assert.strictEqual(r.remind[0].askedAt, Date.parse('2026-12-28T22:00:00.000Z'));
+  assert.strictEqual(r.remind[0].closerId, 'c@example.com');
+  // Once reminded it is never reminded again, however long it waits.
+  const later = lr.pickAskFollowUps([{ appointmentId: 'waiting', value: markers[3].value }], { now: now + 10 * 86400000, open });
+  assert.deepStrictEqual([later.remind.length, later.waiting.length], [0, 1]);
+});
+
+t('the reminder is the same question with one line on top, and the weekly list counts per closer', () => {
+  const base = { prospectName: 'Ana', callAt: '2026-12-01T19:00:00Z', outcome: 'disqualified', status: 'unclear' };
+  const es = lr.buildAskMessage({ ...base, lang: 'es', reminder: true });
+  assert.ok(es.startsWith('🔔 *Recordatorio:*') && es.endsWith(lr.buildAskMessage({ ...base, lang: 'es' })));
+  assert.ok(lr.buildAskMessage({ ...base, lang: 'en', reminder: true }).startsWith('🔔 *Reminder:*'));
+  const rows = [{ who: 'Jose Carranza', count: 2, oldestAskedAt: Date.parse('2026-12-21T22:00:00Z') }, { who: 'Ron Duarte', count: 1, oldestAskedAt: Date.parse('2026-12-28T22:00:00Z') }];
+  const en = lr.buildAskDigest({ rows, lang: 'en' });
+  assert.ok(en.includes('3 loss reason questions with no answer') && en.includes('*Jose Carranza*: 2, oldest asked on Dec 21'));
+  assert.ok(lr.buildAskDigest({ rows: [rows[1]], lang: 'es' }).includes('1 pregunta de motivo sin responder'));
+  for (const text of [es, en, lr.buildAskDigest({ rows, lang: 'es' })]) assert.ok(!/—|–/.test(text));
+});
+
+t('index.js follows up dry by default, marks the reminder before seeding reactions, and sends the list once a week', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
+  const fn = src.slice(src.indexOf('async function followUpLostReasonAsks('), src.indexOf("// The closer's tap on a question"));
+  assert.ok(src.includes('await followUpLostReasonAsks();'));
+  assert.ok(fn.includes("process.env.LOST_REASON_ASK_MODE === 'live'"));
+  assert.ok(fn.indexOf('if (!live) continue;') > 0 && fn.indexOf('if (!live) continue;') < fn.indexOf('chat.postMessage'));
+  assert.ok(fn.indexOf('`reminded|') > fn.indexOf('chat.postMessage') && fn.indexOf('`reminded|') < fn.indexOf('reactions.add'));
+  assert.ok(fn.includes('event_type: lostReasonFill.ASK_EVENT'));
+  assert.ok(fn.includes('lostReasonFill.needsReason(o)'));
+  assert.ok(fn.includes('lostReasonFill.crWeekday(now) !== lostReasonFill.ASK_DIGEST_WEEKDAY'));
+  assert.ok(fn.indexOf('if (sent && sent.length) return;') < fn.indexOf('channel: RON_SLACK_ID, text'));
+  assert.ok(fn.includes("reportUnmappedClosers('Lost reason reminder', unmapped)"));
+});
+
 (async () => {
   for (const [name, fn] of tests) { await fn(); console.log(`ok - ${name}`); }
   console.log(`\n${tests.length} tests passed`);
