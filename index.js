@@ -18392,7 +18392,7 @@ async function ghlFindConversationId(contactId) {
   return id;
 }
 
-async function ghlMoveOpportunityStage(oppId, stageId, pipelineId = STRIKE_PIPELINE_ID) {
+async function ghlMoveOpportunityStage(oppId, stageId, pipelineId = STRIKE_PIPELINE_ID, { status = null } = {}) {
   const res = await ghlFetch(`https://services.leadconnectorhq.com/opportunities/${oppId}`, {
     method: 'PUT',
     headers: {
@@ -18400,7 +18400,7 @@ async function ghlMoveOpportunityStage(oppId, stageId, pipelineId = STRIKE_PIPEL
       'Version': '2021-07-28',
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ pipelineId, pipelineStageId: stageId }),
+    body: JSON.stringify({ pipelineId, pipelineStageId: stageId, ...(status ? { status } : {}) }),
   }, { label: `PUT /opportunities/${oppId}` });
   if (!res.ok) throw new Error(`opp PUT ${oppId} → ${res.status}: ${(await res.text()).slice(0, 150)}`);
   return true;
@@ -26766,15 +26766,18 @@ async function runBacklogReactivationOnce(correlationId) {
 
   // Struck out (Ron, 2026-11-10): the workflow tags reactivacion-cerrada 7 days
   // after the closing template with no reply. Move the card to the Lost STAGE
-  // only. Never the status: status Lost fires "Outcome: Generic Lost" and the
-  // Outcome Webhook, and the dash then invents an appointment for a lead who
-  // never booked.
+  // and close it as ABANDONED in the same call (Ron, 2026-12-30), so it stops
+  // counting as an open card. Never status Lost: that fires "Outcome: Generic
+  // Lost" and the Outcome Webhook, and the dash then invents an appointment for
+  // a lead who never booked. Abandoned fires nothing (tested 2026-12-30 on two
+  // cards, then on 2,394). A lead who held a call (call-showed) stays open, so
+  // the outcome loop still asks the closer.
   const struckOut = cards.filter((o) => String(o.status || 'open') === 'open'
     && (o.contact?.tags || []).map((x) => String(x).toLowerCase()).includes(backlogReact.CONFIG.closedTag));
   let closed = 0;
   if (mode === 'live') {
     for (const o of struckOut) {
-      try { await ghlMoveOpportunityStage(o.id, backlogReact.CONFIG.lostStageId); closed++; }
+      try { await ghlMoveOpportunityStage(o.id, backlogReact.CONFIG.lostStageId, STRIKE_PIPELINE_ID, { status: backlogReact.struckOutStatus(o.contact?.tags) }); closed++; }
       catch (err) { console.error(`backlog-react: Lost move failed ${o.id}:`, err.message); }
     }
   }

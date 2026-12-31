@@ -312,6 +312,13 @@ check('all four stages are in scope', [S.INITIAL_CONTACT, S.STRIKE_1, S.STRIKE_2
   const k = await br.takeUntilCap(mixed, async (c) => c.kind, 5);
   check('cap: skips do not use a slot, short list ends early', [k.taken, k.skipped, k.examined], [2, 2, 4]);
   check('cap: default maxExamined is 4x the limit', (await br.takeUntilCap(allHeld, async (c) => c.kind, 10)).examined, 40);
+  // Struck-out cards close as abandoned, never lost (Ron, 2026-12-30).
+  check('struck out: closes as abandoned', [br.struckOutStatus(['intake-done', 'reactivacion-cerrada']), br.struckOutStatus(undefined)], ['abandoned', 'abandoned']);
+  check('struck out: a held call keeps the card open', br.struckOutStatus(['Call-Showed', 'reactivacion-cerrada']), null);
+  const SRC4 = require('fs').readFileSync(require('path').join(__dirname, '..', 'index.js'), 'utf8');
+  check('index: the Lost move passes the struck-out status', /ghlMoveOpportunityStage\(o\.id, backlogReact\.CONFIG\.lostStageId, STRIKE_PIPELINE_ID, \{ status: backlogReact\.struckOutStatus\(o\.contact\?\.tags\) \}\)/.test(SRC4), true);
+  check('index: a stage move sends a status only when given one', /pipelineStageId: stageId, \.\.\.\(status \? \{ status \} : \{\}\)/.test(SRC4), true);
+  check('index: nothing sets status lost on a struck-out card', /struckOutStatus[\s\S]{0,400}'lost'/.test(require('fs').readFileSync(require('path').join(__dirname, '..', 'lib', 'backlogReactivation.js'), 'utf8')), false);
   if (failures > 0) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
   console.log('\nall checks passed');
 })();
