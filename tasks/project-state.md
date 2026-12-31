@@ -2203,3 +2203,13 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - A struck-out lead tagged `call-showed` keeps its status, so the outcome loop still asks the closer.
 - Same day, by hand through the GHL connector: the 2,394 open cards in Lost (2,131) and No Fit (263) were set to abandoned. 20 Lost cards tagged `call-showed` stay open. Open cards on Appointment Setting: 3,587 to 1,193.
 - Not covered: a card a person drags to Lost by hand keeps status open.
+
+## 2026-12-31: Weekly Lost and No Fit status sweep (#731)
+
+- New cron `runLostStatusSweep`, Mondays 7:15 CR (`15 7 * * 1`), declared in `STATIC_CRON_SCHEDULES`. Rules in `lib/lostStatusSweep.js`, tests in `test/lost-status-sweep.test.js`.
+- It sets open cards left in the Lost and No Fit columns to status `abandoned` (cards a person dragged there). Never status `lost`.
+- Stays open: a lead tagged `call-showed`, and a card moved in the last 48 hours.
+- Over 300 cards in one run closes nothing and DMs Ron. After closing it reads the columns again and compares.
+- Kill switch: `LOST_SWEEP_MODE=off` (default `live`, `dry_run` counts only). No env var was set.
+- Recipe spec: `automations/ops/recipes/lost-status-sweep.md` (automations #68).
+- Not verified live: first run is Monday 2027-01-04.
