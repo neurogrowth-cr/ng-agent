@@ -2195,3 +2195,11 @@ Ron asked to fill the empty loss reason from REVI: no lost or disqualified outco
 - **Known edge.** A silent lead with two open cards, one in a strike stage and one in Hot Strike, can still get a draft card for Sebastián (the silent path knows only the card it came from). Nothing sends on its own for that lead.
 - **Verified.** `test/pipeline-guardian.test.js`, `test/quiet-follow-up.test.js`, whole suite and CI green. No migration, no env var.
 - **To see.** `hot_strike` in the skip counts of the first guardian run after the deploy.
+
+## 2026-12-30: Struck-out backlog cards close as abandoned (#729)
+
+- The backlog campaign's move to Lost now sets status `abandoned` in the same PUT (`ghlMoveOpportunityStage` takes an optional `status`; `backlogReact.struckOutStatus` decides it). Before, the card kept status `open`.
+- Never status `lost`: it fires "Outcome: Generic Lost" and the Outcome Webhook. `abandoned` fires nothing (tested on two cards, then on 2,394).
+- A struck-out lead tagged `call-showed` keeps its status, so the outcome loop still asks the closer.
+- Same day, by hand through the GHL connector: the 2,394 open cards in Lost (2,131) and No Fit (263) were set to abandoned. 20 Lost cards tagged `call-showed` stay open. Open cards on Appointment Setting: 3,587 to 1,193.
+- Not covered: a card a person drags to Lost by hand keeps status open.
