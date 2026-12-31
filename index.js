@@ -26880,6 +26880,63 @@ async function runBacklogReactivationOnce(correlationId) {
 }
 
 cron.schedule('30 9 * * 1-5', wrapCronJob('runBacklogReactivation', async (c) => { await runBacklogReactivation(c); }, { timeoutMs: BACKLOG_REACT_RUN_TIMEOUT_MS }), { timezone: 'America/Costa_Rica' });
+
+// ── Lost and No Fit: weekly status sweep (Ron, 2026-12-31) ───────────────────
+// A card a person drags to Lost or No Fit keeps status `open`, so the open count
+// drifts up (2,414 by 2026-12-30). Mondays 7:15 CR this closes those cards as
+// ABANDONED. Never status `lost`: that fires the Lost workflows. A lead tagged
+// call-showed stays open (the outcome loop still asks the closer) and so does a
+// card moved in the last 48 hours. Rules and criteria: lib/lostStatusSweep.js and
+// ~/automations/ops/recipes/lost-status-sweep.md.
+//   LOST_SWEEP_MODE  live (default) | dry_run (counts, closes nothing) | off
+// Declared in STATIC_CRON_SCHEDULES.
+const lostSweep = require('./lib/lostStatusSweep');
+function lostSweepMode() {
+  const m = String(process.env.LOST_SWEEP_MODE || 'live').trim().toLowerCase();
+  return ['live', 'dry_run', 'off'].includes(m) ? m : 'off';
+}
+async function lostSweepReadOpen() {
+  const cards = [];
+  for (const stageId of Object.values(lostSweep.CONFIG.stages)) cards.push(...await ghlSearchOppsByStage(stageId));
+  return cards;
+}
+async function runLostStatusSweep(correlationId) {
+  const mode = lostSweepMode();
+  if (mode === 'off') return;
+  const log = (status, output) => logActivity({ event_type: 'lost_sweep', event_source: 'cron', action: 'lost_sweep_run', status, output, correlation_id: correlationId });
+  const dm = (text) => slack.client.chat.postMessage({ channel: RON_SLACK_ID, text })
+    .catch((e) => console.error('lost-sweep: DM failed:', e.message));
+  try {
+    const sel = lostSweep.selectSweep(await lostSweepReadOpen(), { now: Date.now() });
+    const picked = sel.abandon.length;
+    const overCap = picked > lostSweep.CONFIG.maxPerRun;
+    let closed = 0, failed = 0, openAfter = null, recheckFailed = false;
+    if (mode === 'live' && !overCap) {
+      for (const o of sel.abandon) {
+        try { await ghlAbandonOpportunity(o.id); closed++; }
+        catch (err) { failed++; console.error(`lost-sweep: abandon failed ${o.id}:`, err.message); }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      // Read the columns again: the check is what GHL shows, not what we sent.
+      if (picked > 0) {
+        try { openAfter = (await lostSweepReadOpen()).length; }
+        catch (err) { recheckFailed = true; console.error('lost-sweep: recheck failed:', err.message); }
+      }
+    }
+    const expectedAfter = lostSweep.expectedOpenAfter({ held: sel.held.length, recent: sel.recent.length, failed, foreign: sel.foreign.length });
+    const health = lostSweep.evaluate({ mode, picked, closed, failed, overCap, foreign: sel.foreign.length, openAfter, expectedAfter, recheckFailed });
+    const line = lostSweep.verdictLine({ mode, picked, closed, held: sel.held.length, recent: sel.recent.length, health });
+    log(health.level === 'green' ? 'ok' : 'warning', { mode, picked, closed, failed, held: sel.held.length, recent: sel.recent.length, foreign: sel.foreign.length, over_cap: overCap, open_after: openAfter, expected_after: expectedAfter });
+    // A quiet week with nothing to close and nothing wrong posts nothing: the
+    // liveness audit already proves the run happened.
+    if (health.level !== 'green' || picked > 0) await dm(mode === 'dry_run' ? `[DRY RUN] ${line}` : line);
+  } catch (err) {
+    log('error', { mode, error: String(err.message || err).slice(0, 300) });
+    await dm(`⚠️ ISSUES · Limpieza Lost y No Fit (${mode}): no pude leer GHL (${String(err.message || err).slice(0, 160)}). No cerré nada.`);
+    throw err;
+  }
+}
+cron.schedule('15 7 * * 1', wrapCronJob('runLostStatusSweep', async (c) => { await runLostStatusSweep(c); }, { timeoutMs: 15 * 60 * 1000 }), { timezone: 'America/Costa_Rica' });
 console.log(`Registered static cron: backlog reactivation (30 9 * * 1-5) mode=${backlogReactMode()}`);
 
 // ─── WENT-QUIET FOLLOW-UP (weekdays 10:30 and 15:30 CR) ──────────────────────
@@ -27472,6 +27529,7 @@ const STATIC_CRON_SCHEDULES = {
   runGuardianWatchdog:          '5 * * * *',
   runGuardianOwnerCheck:        '*/5 * * * *',
   runBacklogReactivation:       '30 9 * * 1-5',
+  runLostStatusSweep:           '15 7 * * 1',
   runStalledProspectFollowups:  '0 11 * * 1-5',
   runStrikeSalesDigest:         '30 21 * * *',
   runUnloggedOutcomeReminders:  '0 9 * * *',
